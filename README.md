@@ -18,7 +18,7 @@ Proofline reviews the complete current PR diff on every head SHA using a strict 
 name: Proofline PR Review
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
   pull_request_review_comment:
     types: [created]
@@ -46,6 +46,9 @@ jobs:
           openai_retries: '1'
           context_provider: 'none' # set to 'ast' for C (.c/.h) cross-file context
 ```
+
+GitHub blocks `pull_request_target` in public repositories by default since December 2, 2026, so use
+`pull_request`. Pull requests from forks get no secrets and are skipped by the `if` above.
 
 ## Configuration
 

@@ -6,10 +6,21 @@ const workflow = readFileSync(new URL('../.github/workflows/openai-review.yml', 
 const action = readFileSync(new URL('../action.yml', import.meta.url), 'utf8')
 
 test('privileged PR review runs only trusted repository source', () => {
-  assert.match(workflow, /pull_request_target:/)
+  assert.match(workflow, /^  pull_request:$/m)
   assert.match(workflow, /repository:\s*\$\{\{\s*github\.repository\s*\}\}/)
   assert.match(workflow, /ref:\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}/)
   assert.doesNotMatch(workflow, /github\.event\.pull_request\.head\.(?:repo|ref|sha)/)
+})
+
+test('reviews start in public repositories and Shadow runs trusted code only', () => {
+  const shadow = readFileSync(new URL('../.github/workflows/pr-review-shadow.yml', import.meta.url), 'utf8')
+  for (const text of [workflow, shadow]) {
+    assert.doesNotMatch(text, /^\s*pull_request_target:/m)
+    assert.match(text, /ref:\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}/)
+  }
+  assert.match(shadow, /head\.repo\.full_name == github\.repository/)
+  assert.doesNotMatch(shadow, /event_name == 'pull_request_target'/)
+  assert.doesNotMatch(shadow, /pull-requests: write/)
 })
 
 test('checkout does not persist GitHub token', () => {
