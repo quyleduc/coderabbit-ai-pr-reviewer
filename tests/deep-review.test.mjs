@@ -488,3 +488,39 @@ test('broken tool arguments are not replayed, and reasoning replay is dropped wh
   const refused = await run(R, [400, 400])
   assert.equal(refused.result.reviewedFiles.length, 0)
 })
+
+test('a fix is posted only when the verifier confirms that it works', async () => {
+  const fix = {start_line: 2, end_line: 2, code: 'struct cfg *c = get_config();\nreturn c ? c->timeout : 0;'}
+  const judged = extra => ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', ...extra}]}]
+  const good = await run(P, [[review([{...finding, fix}])], [judged({fix_works: true})]])
+  const {message, marker, startLine, endLine} = good.result.findings[0]
+  assert.ok(message.includes('```suggestion\n  struct cfg *c = get_config();\n  return c ? c->timeout : 0;\n```'))
+  assert.ok(message.endsWith(marker))
+  assert.deepEqual([startLine, endLine], [2, 2])
+  assert.match(good.requests[1].body.messages[1].content, /replaces lines 2-2:\n {2}struct cfg/)
+  for (const extra of [{fix_works: false}, {}, {fix_works: 'true'}]) {
+    const {result} = await run(P, [[review([{...finding, fix}])], [judged(extra)]])
+    assert.equal(result.findings.length, 1)
+    assert.doesNotMatch(result.findings[0].message, /suggestion/)
+  }
+  // Without a verdict nobody has checked the fix.
+  const failed = await run(P, [[review([{...finding, fix}])], 400])
+  assert.match(failed.result.findings[0].message, /Not independently verified/)
+  assert.doesNotMatch(failed.result.findings[0].message, /suggestion/)
+})
+
+test('a bad fix costs no extra turn and does not hide the finding', async () => {
+  const {result, requests} = await run(P, [
+    [review([{...finding, fix: {start_line: 1, end_line: 2, code: 'x'}}])], [verdict('confirmed')]])
+  assert.equal(requests.length, 2)
+  assert.equal(result.findings.length, 1)
+})
+
+test('a fix over several lines moves the comment to all of them, with the same marker', async () => {
+  const wide = {files: [{path: 'src/run.c', patch: '@@ -0,0 +1,3 @@\n+int run(void) {\n+  return get_config()->timeout;\n+}'}]}
+  const fix = {start_line: 1, end_line: 3, code: 'int run(void) {\n  return get_config() ? 1 : 0;\n}'}
+  const ok = ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', fix_works: true}]}]
+  const [plain, fixed] = [await run(P, [[review()], [ok]], wide), await run(P, [[review([{...finding, fix}])], [ok]], wide)]
+  assert.deepEqual([fixed.result.findings[0].startLine, fixed.result.findings[0].endLine], [1, 3])
+  assert.equal(fixed.result.findings[0].marker, plain.result.findings[0].marker)
+})

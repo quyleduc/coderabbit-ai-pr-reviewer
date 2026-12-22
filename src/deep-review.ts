@@ -23,6 +23,8 @@ import {
   unhandledStates
   // eslint-disable-next-line import/extensions
 } from './deep-context.ts'
+// eslint-disable-next-line import/extensions
+import {parseFix, renderFix, type Fix} from './deep-fix.ts'
 import {
   addedSourceLines,
   sanitizeFindingMessage,
@@ -114,6 +116,8 @@ interface Verdict {
   duplicateOf: number
   /** Nothing in the repository sets it off. */
   unreached: boolean
+  /** The proposed replacement is complete and safe to apply as it is. */
+  fixWorks: boolean
   severity: unknown
 }
 
@@ -141,6 +145,7 @@ interface Candidate {
   support: Support[]
   /** Supporting quotes that are not in the source, so not passed on. */
   badSupport: number
+  fix: Fix | null
 }
 
 export interface DeepReviewResult {
@@ -253,27 +258,53 @@ const SUBMIT_REVIEW: ToolSpec = {
     summary: text('What the change does and how risky it is, 2-5 sentences'),
     findings: {
       type: 'array',
-      items: object({
-        path: text('Changed file that contains the defect'),
-        line: integer('An ADDED line, numbered as in the new file'),
-        evidence: text('Exact full source text of that added line'),
-        severity: {type: 'string', enum: ['high', 'medium', 'low']},
-        // eslint-disable-next-line camelcase
-        rule_id: text('ID from the defect catalog'),
-        problem: text('What is wrong and how to fix it'),
-        trigger: text('Concrete input, state or call sequence that hits it'),
-        impact: text('Wrong result, crash or exposure that follows'),
-        support: {
-          type: 'array',
-          description:
-            'Other head-commit lines that prove it, such as a caller or definition. Empty if the added line alone proves it.',
-          items: object({
-            path: text('Path from the repository root'),
-            line: integer('Line number'),
-            quote: text('Exact source text of that line')
-          })
-        }
-      })
+      items: object(
+        {
+          path: text('Changed file that contains the defect'),
+          line: integer('An ADDED line, numbered as in the new file'),
+          evidence: text('Exact full source text of that added line'),
+          severity: {type: 'string', enum: ['high', 'medium', 'low']},
+          // eslint-disable-next-line camelcase
+          rule_id: text('ID from the defect catalog'),
+          problem: text('What is wrong and how to fix it'),
+          trigger: text('Concrete input, state or call sequence that hits it'),
+          impact: text('Wrong result, crash or exposure that follows'),
+          support: {
+            type: 'array',
+            description:
+              'Other head-commit lines that prove it, such as a caller or definition. Empty if the added line alone proves it.',
+            items: object({
+              path: text('Path from the repository root'),
+              line: integer('Line number'),
+              quote: text('Exact source text of that line')
+            })
+          },
+          fix: {
+            ...object({
+              // eslint-disable-next-line camelcase
+              start_line: integer('First added line to replace'),
+              // eslint-disable-next-line camelcase
+              end_line: integer('Last added line to replace, at most 10 lines'),
+              code: text(
+                'Full replacement for exactly these lines, with indentation, without line numbers or "+"'
+              )
+            }),
+            description:
+              'Optional. Only if replacing these added lines, which include "line", fully fixes the defect.'
+          }
+        },
+        [
+          'path',
+          'line',
+          'evidence',
+          'severity',
+          'rule_id',
+          'problem',
+          'trigger',
+          'impact',
+          'support'
+        ]
+      )
     }
   })
 }
@@ -299,6 +330,12 @@ const SUBMIT_VERDICTS: ToolSpec = {
         reached_by: text(
           'path:line in this repository, or the everyday outside event, that sets it off; "nothing" if it needs values or calls that do not occur here'
         ),
+        // eslint-disable-next-line camelcase
+        fix_works: {
+          type: 'boolean',
+          description:
+            'true only if the proposed fix can be applied as it is; false if there is none'
+        },
         reason: text('The code that decides it')
       })
     }
@@ -348,7 +385,7 @@ Report only defects this PR introduces or exposes, that you can prove from code 
 
 ${JUDGEMENT}
 
-If a defect shows up in an unchanged file, anchor it to the added line that causes it and list the other location in support. If only deleted lines cause it and no added line fits, describe it in the summary.
+If a defect shows up in an unchanged file, anchor it to the added line that causes it and list the other location in support. Give a fix only when a short replacement of added lines is complete: it compiles as it stands, keeps the intended behavior and needs no other edit, import or decision. Otherwise leave fix out. If only deleted lines cause it and no added line fits, describe it in the summary.
 
 Defect catalog for rule_id:
 ${renderReviewRuleCatalog()}
@@ -369,6 +406,8 @@ Verdict "confirmed": you traced the trigger to the impact in the code. Verdict "
 
 ${JUDGEMENT}
 Give the severity you can justify from the code; it may be lower than claimed.
+
+Some findings carry a proposed fix that the author could commit with one click. Set fix_works to true only if replacing exactly those lines compiles, removes the defect, uses only names that exist there, and breaks nothing else. A wrong fix does not make the finding wrong; set fix_works to false.
 
 Finish by calling submit_verdicts with one verdict for every finding.`
 }
@@ -496,14 +535,16 @@ function parseCandidate(
     trigger: requiredText(item.trigger, 'trigger', 1000),
     impact: requiredText(item.impact, 'impact', 1000),
     support,
-    badSupport
+    badSupport,
+    fix: parseFix(item.fix, line, lines.texts, repo.files.get(path) ?? '')
   }
 }
 
 function formatFinding(
   item: Candidate,
   verified: boolean,
-  unused = false
+  unused = false,
+  fix: Fix | null = null
 ): DeepFinding {
   const parts = [
     `**${item.severity.toUpperCase()} / ${item.ruleId}**`,
@@ -521,6 +562,7 @@ function formatFinding(
     parts.push('_No caller found outside tests, so severity is limited._')
   }
   if (!verified) parts.push('_Not independently verified._')
+  if (fix) parts.push(renderFix(fix))
   const marker = item.uniqueEvidence
     ? `<!-- coderabbit:deep-finding-v1:${createHash('sha256')
         .update(JSON.stringify([item.path, item.ruleId, squash(item.evidence)]))
@@ -529,8 +571,9 @@ function formatFinding(
   if (marker) parts.push(marker)
   return {
     path: item.path,
-    startLine: item.line,
-    endLine: item.line,
+    // A suggestion replaces exactly the lines its comment is attached to.
+    startLine: fix?.startLine ?? item.line,
+    endLine: fix?.endLine ?? item.line,
     severity: item.severity,
     ...(item.uniqueEvidence ? {evidence: item.evidence} : {}),
     message: parts.join('\n\n'),
@@ -743,7 +786,10 @@ function verifyPrompt(
             item.badSupport > 0
               ? ` (${item.badSupport} more quoted lines do not exist in the source; be sceptical)`
               : ''
-          }`
+          }`,
+          item.fix
+            ? `Proposed fix, replaces lines ${item.fix.startLine}-${item.fix.endLine}:\n${item.fix.code}`
+            : 'Proposed fix: none'
         ].join('\n')
       )
       .join('\n\n')}`,
@@ -1074,6 +1120,7 @@ export async function runDeepReview(
                 confidence: Number(entry.confidence ?? 100),
                 duplicateOf: Number(entry.duplicate_of ?? 0),
                 severity: entry.severity,
+                fixWorks: entry.fix_works === true,
                 unreached: /^\W*(?:nothing|none|n\/a|không)\b/i.test(
                   String(entry.reached_by ?? '')
                 )
@@ -1140,7 +1187,8 @@ export async function runDeepReview(
         formatFinding(
           {...item, severity: unused ? 'medium' : judged},
           verdict !== undefined,
-          unused
+          unused,
+          verdict?.fixWorks ? item.fix : null
         )
       )
     }

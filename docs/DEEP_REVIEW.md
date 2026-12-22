@@ -35,7 +35,11 @@ with:
    are dropped. Minor ones, and ones nothing in the repository can set off, are only
    listed in the summary. Code without a caller cannot be rated high. If
    this step fails, findings are posted with a "Not independently verified" note.
-6. Up to 10 new findings are published, even when some files could not be reviewed.
+6. A finding may carry a fix for at most 10 added lines, shown as a GitHub suggestion that
+   can be committed with one click. It is posted only if it passes static checks (range,
+   balanced brackets, no hidden characters) and the second session confirms it. Otherwise
+   only the finding is posted. Fixes are not compiled or tested, so read them first.
+7. Up to 10 new findings are published, even when some files could not be reviewed.
    In that case the job fails and the comment lists the missing files.
 
 `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` (first match, from the base branch) is given to
