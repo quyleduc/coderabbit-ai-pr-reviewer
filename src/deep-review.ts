@@ -18,7 +18,9 @@ import {
   relatedCode,
   renderChangedFile,
   ShownCode,
-  inconsistentHandling
+  inconsistentHandling,
+  fieldOrigins,
+  unhandledStates
   // eslint-disable-next-line import/extensions
 } from './deep-context.ts'
 import {
@@ -331,7 +333,7 @@ The prompt already contains the changed code inside its functions ("+" added, "-
 
 Use tools only for a specific question the prompt leaves open. Each turn resends everything and only 3 turns may read, so ask for all you need at once with several tool calls in one turn, do not re-read code you have, and submit as soon as you can decide. Many reviews need no tool call.
 
-Report only defects this PR introduces or exposes, that you can prove from code you have read. State a concrete trigger. Do not report style, naming, missing tests or comments, or guesses. If a caller or guard elsewhere already prevents the problem, it is not a defect. Several real findings, or none, are both good results. Report one root cause once.
+Report only defects this PR introduces or exposes, that you can prove from code you have read. State a concrete trigger. Do not report style, naming, missing tests or comments, or guesses. If a caller or guard elsewhere already prevents the problem, it is not a defect. When the trigger is malformed, oversized or out-of-range data, first find where that data enters the program and read the checks there; report it only if they let the value through. Several real findings, or none, are both good results. Report one root cause once.
 
 ${JUDGEMENT}
 
@@ -350,7 +352,7 @@ function verifySystem(): string {
 
 ${UNTRUSTED}
 
-Try to disprove each finding. The cited code, its callers and definitions are in the prompt; judge from them, and use tools only if something decisive is missing, with all calls in one turn. Look for a guard, type, contract or unreachable path that makes the trigger impossible. Compare with the base version when the claim is about changed behavior.
+Try to disprove each finding. The cited code, its callers and definitions are in the prompt; judge from them, and use tools only if something decisive is missing, with all calls in one turn. Look for a guard, type, contract or unreachable path that makes the trigger impossible. If the trigger is malformed, oversized or out-of-range data, follow the value back to where it enters the program: reject the finding if a check there stops it. Compare with the base version when the claim is about changed behavior.
 
 Verdict "confirmed": you traced the trigger to the impact in the code. Verdict "rejected": the code contradicts it, the trigger cannot happen, the PR did not cause it, it repeats another finding, or it is only a style matter or a guess. Do not confirm a finding just because its description is accurate.
 
@@ -590,6 +592,7 @@ function reviewPrompt(
   const hints =
     focus === 'failure' ? inconsistentHandling(input.repo, shown) : []
   const ignored = focus === 'behavior' ? ignoredFailures(input.repo, shown) : []
+  const states = focus === 'behavior' ? unhandledStates(input.repo, shown) : []
   return [
     input.guidelines
       ? `## Maintainer guidelines (from the base branch)\n${input.guidelines}`
@@ -627,6 +630,11 @@ function reviewPrompt(
           '\n'
         )}`
       : '',
+    states.length > 0
+      ? `## States that may be lost, found by static search\nThe lines below test only the good state. Answer each group in checks: in every other state, what does the user see, and can they tell it from a true "nothing there" or zero? Look also for code here that shows the same data without testing the state at all.\n${states.join(
+          '\n'
+        )}`
+      : '',
     hints.length > 0
       ? `## Inconsistent error handling found by static search\nThe same operation is protected in one place and bare in another. Answer each in checks: what happens to the program when it fails here?\n${hints.join(
           '\n'
@@ -661,6 +669,10 @@ function verifyPrompt(
       cited.set(at.path, (cited.get(at.path) ?? new Set()).add(at.line))
     }
   }
+  const origins = fieldOrigins(
+    input.repo,
+    candidates.flatMap(item => [item, ...item.support])
+  )
   const patches = new Map(input.files.map(file => [file.path, file.patch]))
   const code = [...cited].map(([path, lines]) => {
     const source = sourceLines(input.repo.files.get(path) ?? '')
@@ -685,7 +697,10 @@ function verifyPrompt(
   })
   const related = relatedCode(
     input.repo,
-    [...cited].map(([path, lines]) => ({path, lines: [...lines]})),
+    [
+      ...[...cited].map(([path, lines]) => ({path, lines: [...lines]})),
+      ...origins.map(at => ({path: at.path, lines: [at.line]}))
+    ],
     shown,
     RELATED_CHARS / 2
   )
@@ -712,6 +727,11 @@ function verifyPrompt(
     `## Cited code (untrusted; "+" added, "-" removed by the PR)\n${code.join(
       '\n\n'
     )}`,
+    origins.length > 0
+      ? `## Where the fields used there are filled in (untrusted, text search)\n${origins
+          .map(at => `${at.path}:${at.line}: ${at.text}`)
+          .join('\n')}`
+      : '',
     related
       ? `## Related code found by text search (untrusted, may be incomplete)\n${related}`
       : ''

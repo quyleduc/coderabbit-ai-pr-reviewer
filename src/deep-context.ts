@@ -799,3 +799,152 @@ export function ignoredFailures(
   }
   return found
 }
+
+const FAILURE_STATE =
+  /unavail|denied|permission|error|fail|offline|disconnect|timeout|invalid|unknown|no_?data|stale|expired|missing/i
+
+/** Enumerations with a failure-like member, by type name. */
+function failureStates(repo: RepoSnapshot): Map<string, string[]> {
+  const states = new Map<string, string[]>()
+  for (const [path, content] of repo.files) {
+    if (!isRuntimeCode(path)) continue
+    const lines = sourceLines(content)
+    for (const [index, line] of lines.entries()) {
+      const name =
+        /^\s*(?:(?:export|public|typedef|const)\s+)*(?:enum\s+(?:class\s+|struct\s+)?(\w+)|class\s+(\w+)\s*\(.*\bEnum\b)/.exec(
+          line
+        )
+      const type = name?.[1] ?? name?.[2]
+      if (!type) continue
+      const body = lines
+        .slice(index, blockEnd(lines, index + 1))
+        .map(row => row.replace(/\/\/.*|#.*|\/\*.*?\*\//g, ''))
+        .join('\n')
+      const members = name?.[2]
+        ? [...body.matchAll(/^\s+([A-Za-z_]\w*)\s*=/gm)].map(item => item[1])
+        : (body.split('{')[1] ?? '')
+            .split('}')[0]
+            .split(',')
+            .map(item => /^\s*(\w+)/.exec(item)?.[1] ?? '')
+            .filter(Boolean)
+      if (
+        members.length < 3 ||
+        !members.some(item => FAILURE_STATE.test(item))
+      ) {
+        continue
+      }
+      // Two languages may declare the same states; one listing is enough.
+      if (!states.has(type)) states.set(type, members)
+    }
+  }
+  return states
+}
+
+/**
+ * Tests for the good state of a source in code that never tells the bad states
+ * apart. A failure then easily looks like a truthful "nothing there" or zero.
+ */
+export function unhandledStates(
+  repo: RepoSnapshot,
+  shown: ShownCode,
+  limit = 8
+): string[] {
+  const found: string[] = []
+  for (const [type, members] of failureStates(repo)) {
+    const calls: string[] = []
+    const member = new RegExp(`\\b${type}(?:::|\\.)(\\w+)`, 'g')
+    const test = new RegExp(
+      `([\\w.>\\[\\]-]*\\w\\]?)\\s*(?:===?|!==?|is(?:\\s+not)?)\\s*(?:\\w+(?:::|\\.))*${type}(?:::|\\.)(\\w+)`,
+      'g'
+    )
+    for (const [path, content] of repo.files) {
+      if (!isRuntimeCode(path) || !shown.hasFile(path)) continue
+      if (!content.includes(type)) continue
+      const lines = sourceLines(content)
+      for (const [index, line] of lines.entries()) {
+        if (!shown.has(path, index + 1)) continue
+        if (/^\s*(?:\/\/|#|\*)/.test(line)) continue
+        const subjects = [...line.matchAll(test)]
+          .filter(match => !FAILURE_STATE.test(match[2]))
+          .map(match => match[1])
+        if (subjects.length === 0) continue
+        const block = enclosingBlock(lines, index + 1)
+        const body = lines.slice(block.from - 1, block.to).join('\n')
+        const handled =
+          [...body.matchAll(member)].some(match =>
+            FAILURE_STATE.test(match[1])
+          ) ||
+          // Handed to a helper, which may tell the states apart.
+          subjects.every(subject =>
+            [
+              `(${subject},`,
+              `(${subject})`,
+              `, ${subject},`,
+              `, ${subject})`
+            ].some(text => body.includes(text))
+          )
+        if (!handled) {
+          calls.push(`  ${path}:${index + 1}: ${clip(line.trim())}`)
+        }
+      }
+    }
+    if (calls.length === 0) continue
+    found.push(
+      `${type} {${members.join(', ')}}\n${calls.slice(0, limit).join('\n')}`
+    )
+    if (found.length >= 3) break
+  }
+  return found
+}
+
+/**
+ * Where the fields used by some code are filled in, followed for two steps.
+ * Checks usually sit at the entrance, far from the code that relies on them.
+ */
+export function fieldOrigins(
+  repo: RepoSnapshot,
+  cited: readonly {path: string; line: number}[],
+  limit = 12
+): {path: string; line: number; text: string}[] {
+  const fieldsOf = (text: string): string[] =>
+    [...text.matchAll(/(?:\.|->)([A-Za-z_]\w{3,})\b(?!\s*\()/g)].map(
+      match => match[1]
+    )
+  const near: string[] = []
+  const around: string[] = []
+  for (const at of cited) {
+    const lines = sourceLines(repo.files.get(at.path) ?? '')
+    if (at.line < 1 || at.line > lines.length) continue
+    const block = enclosingBlock(lines, at.line)
+    near.push(...fieldsOf(lines[at.line - 1]))
+    around.push(...fieldsOf(lines.slice(block.from - 1, block.to).join('\n')))
+  }
+  const seen = new Set<string>()
+  const skip = new Set(cited.map(at => `${at.path}:${at.line}`))
+  const found: {path: string; line: number; text: string}[] = []
+  let names = [...new Set([...near, ...around])].slice(0, 6)
+  for (let step = 0; step < 2 && names.length > 0; step++) {
+    const next: string[] = []
+    for (const name of names) {
+      seen.add(name)
+      const write = new RegExp(
+        `(?:["']${name}["']|(?:\\.|->)${name}(?:\\[[^\\]]*\\])?\\s*=(?!=)|\\w\\s*\\((?:.*[^\\w])?${name}\\s*,)`
+      )
+      let count = 0
+      for (const [path, content] of repo.files) {
+        if (!isRuntimeCode(path) || !content.includes(name)) continue
+        for (const [index, line] of sourceLines(content).entries()) {
+          if (count >= 3 || found.length >= limit) break
+          const key = `${path}:${index + 1}`
+          if (skip.has(key) || !write.test(line)) continue
+          skip.add(key)
+          count++
+          found.push({path, line: index + 1, text: clip(line.trim())})
+          next.push(...fieldsOf(line))
+        }
+      }
+    }
+    names = [...new Set(next)].filter(name => !seen.has(name)).slice(0, 6)
+  }
+  return found
+}

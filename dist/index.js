@@ -81906,6 +81906,136 @@ function ignoredFailures(repo, shown, limit = 6) {
     }
     return found;
 }
+const FAILURE_STATE = /unavail|denied|permission|error|fail|offline|disconnect|timeout|invalid|unknown|no_?data|stale|expired|missing/i;
+/** Enumerations with a failure-like member, by type name. */
+function failureStates(repo) {
+    const states = new Map();
+    for (const [path, content] of repo.files) {
+        if (!isRuntimeCode(path))
+            continue;
+        const lines = sourceLines(content);
+        for (const [index, line] of lines.entries()) {
+            const name = /^\s*(?:(?:export|public|typedef|const)\s+)*(?:enum\s+(?:class\s+|struct\s+)?(\w+)|class\s+(\w+)\s*\(.*\bEnum\b)/.exec(line);
+            const type = name?.[1] ?? name?.[2];
+            if (!type)
+                continue;
+            const body = lines
+                .slice(index, blockEnd(lines, index + 1))
+                .map(row => row.replace(/\/\/.*|#.*|\/\*.*?\*\//g, ''))
+                .join('\n');
+            const members = name?.[2]
+                ? [...body.matchAll(/^\s+([A-Za-z_]\w*)\s*=/gm)].map(item => item[1])
+                : (body.split('{')[1] ?? '')
+                    .split('}')[0]
+                    .split(',')
+                    .map(item => /^\s*(\w+)/.exec(item)?.[1] ?? '')
+                    .filter(Boolean);
+            if (members.length < 3 ||
+                !members.some(item => FAILURE_STATE.test(item))) {
+                continue;
+            }
+            // Two languages may declare the same states; one listing is enough.
+            if (!states.has(type))
+                states.set(type, members);
+        }
+    }
+    return states;
+}
+/**
+ * Tests for the good state of a source in code that never tells the bad states
+ * apart. A failure then easily looks like a truthful "nothing there" or zero.
+ */
+function unhandledStates(repo, shown, limit = 8) {
+    const found = [];
+    for (const [type, members] of failureStates(repo)) {
+        const calls = [];
+        const member = new RegExp(`\\b${type}(?:::|\\.)(\\w+)`, 'g');
+        const test = new RegExp(`([\\w.>\\[\\]-]*\\w\\]?)\\s*(?:===?|!==?|is(?:\\s+not)?)\\s*(?:\\w+(?:::|\\.))*${type}(?:::|\\.)(\\w+)`, 'g');
+        for (const [path, content] of repo.files) {
+            if (!isRuntimeCode(path) || !shown.hasFile(path))
+                continue;
+            if (!content.includes(type))
+                continue;
+            const lines = sourceLines(content);
+            for (const [index, line] of lines.entries()) {
+                if (!shown.has(path, index + 1))
+                    continue;
+                if (/^\s*(?:\/\/|#|\*)/.test(line))
+                    continue;
+                const subjects = [...line.matchAll(test)]
+                    .filter(match => !FAILURE_STATE.test(match[2]))
+                    .map(match => match[1]);
+                if (subjects.length === 0)
+                    continue;
+                const block = enclosingBlock(lines, index + 1);
+                const body = lines.slice(block.from - 1, block.to).join('\n');
+                const handled = [...body.matchAll(member)].some(match => FAILURE_STATE.test(match[1])) ||
+                    // Handed to a helper, which may tell the states apart.
+                    subjects.every(subject => [
+                        `(${subject},`,
+                        `(${subject})`,
+                        `, ${subject},`,
+                        `, ${subject})`
+                    ].some(text => body.includes(text)));
+                if (!handled) {
+                    calls.push(`  ${path}:${index + 1}: ${clip(line.trim())}`);
+                }
+            }
+        }
+        if (calls.length === 0)
+            continue;
+        found.push(`${type} {${members.join(', ')}}\n${calls.slice(0, limit).join('\n')}`);
+        if (found.length >= 3)
+            break;
+    }
+    return found;
+}
+/**
+ * Where the fields used by some code are filled in, followed for two steps.
+ * Checks usually sit at the entrance, far from the code that relies on them.
+ */
+function fieldOrigins(repo, cited, limit = 12) {
+    const fieldsOf = (text) => [...text.matchAll(/(?:\.|->)([A-Za-z_]\w{3,})\b(?!\s*\()/g)].map(match => match[1]);
+    const near = [];
+    const around = [];
+    for (const at of cited) {
+        const lines = sourceLines(repo.files.get(at.path) ?? '');
+        if (at.line < 1 || at.line > lines.length)
+            continue;
+        const block = enclosingBlock(lines, at.line);
+        near.push(...fieldsOf(lines[at.line - 1]));
+        around.push(...fieldsOf(lines.slice(block.from - 1, block.to).join('\n')));
+    }
+    const seen = new Set();
+    const skip = new Set(cited.map(at => `${at.path}:${at.line}`));
+    const found = [];
+    let names = [...new Set([...near, ...around])].slice(0, 6);
+    for (let step = 0; step < 2 && names.length > 0; step++) {
+        const next = [];
+        for (const name of names) {
+            seen.add(name);
+            const write = new RegExp(`(?:["']${name}["']|(?:\\.|->)${name}(?:\\[[^\\]]*\\])?\\s*=(?!=)|\\w\\s*\\((?:.*[^\\w])?${name}\\s*,)`);
+            let count = 0;
+            for (const [path, content] of repo.files) {
+                if (!isRuntimeCode(path) || !content.includes(name))
+                    continue;
+                for (const [index, line] of sourceLines(content).entries()) {
+                    if (count >= 3 || found.length >= limit)
+                        break;
+                    const key = `${path}:${index + 1}`;
+                    if (skip.has(key) || !write.test(line))
+                        continue;
+                    skip.add(key);
+                    count++;
+                    found.push({ path, line: index + 1, text: clip(line.trim()) });
+                    next.push(...fieldsOf(line));
+                }
+            }
+        }
+        names = [...new Set(next)].filter(name => !seen.has(name)).slice(0, 6);
+    }
+    return found;
+}
 
 // EXTERNAL MODULE: ./lib/review-protocol.js
 var review_protocol = __nccwpck_require__(9109);
@@ -82095,7 +82225,7 @@ The prompt already contains the changed code inside its functions ("+" added, "-
 
 Use tools only for a specific question the prompt leaves open. Each turn resends everything and only 3 turns may read, so ask for all you need at once with several tool calls in one turn, do not re-read code you have, and submit as soon as you can decide. Many reviews need no tool call.
 
-Report only defects this PR introduces or exposes, that you can prove from code you have read. State a concrete trigger. Do not report style, naming, missing tests or comments, or guesses. If a caller or guard elsewhere already prevents the problem, it is not a defect. Several real findings, or none, are both good results. Report one root cause once.
+Report only defects this PR introduces or exposes, that you can prove from code you have read. State a concrete trigger. Do not report style, naming, missing tests or comments, or guesses. If a caller or guard elsewhere already prevents the problem, it is not a defect. When the trigger is malformed, oversized or out-of-range data, first find where that data enters the program and read the checks there; report it only if they let the value through. Several real findings, or none, are both good results. Report one root cause once.
 
 ${JUDGEMENT}
 
@@ -82111,7 +82241,7 @@ function verifySystem() {
 
 ${UNTRUSTED}
 
-Try to disprove each finding. The cited code, its callers and definitions are in the prompt; judge from them, and use tools only if something decisive is missing, with all calls in one turn. Look for a guard, type, contract or unreachable path that makes the trigger impossible. Compare with the base version when the claim is about changed behavior.
+Try to disprove each finding. The cited code, its callers and definitions are in the prompt; judge from them, and use tools only if something decisive is missing, with all calls in one turn. Look for a guard, type, contract or unreachable path that makes the trigger impossible. If the trigger is malformed, oversized or out-of-range data, follow the value back to where it enters the program: reject the finding if a check there stops it. Compare with the base version when the claim is about changed behavior.
 
 Verdict "confirmed": you traced the trigger to the impact in the code. Verdict "rejected": the code contradicts it, the trigger cannot happen, the PR did not cause it, it repeats another finding, or it is only a style matter or a guess. Do not confirm a finding just because its description is accurate.
 
@@ -82295,6 +82425,7 @@ function reviewPrompt(input, batch, shown, focus) {
         : [];
     const hints = focus === 'failure' ? inconsistentHandling(input.repo, shown) : [];
     const ignored = focus === 'behavior' ? ignoredFailures(input.repo, shown) : [];
+    const states = focus === 'behavior' ? unhandledStates(input.repo, shown) : [];
     return [
         input.guidelines
             ? `## Maintainer guidelines (from the base branch)\n${input.guidelines}`
@@ -82323,6 +82454,9 @@ function reviewPrompt(input, batch, shown, focus) {
         ignored.length > 0
             ? `## Ignored failure results found by static search\nThese functions return false on failure and the calls below drop that answer. Answer each in checks: can the largest or smallest possible argument make it fail, and what does the user then see?\n${ignored.join('\n')}`
             : '',
+        states.length > 0
+            ? `## States that may be lost, found by static search\nThe lines below test only the good state. Answer each group in checks: in every other state, what does the user see, and can they tell it from a true "nothing there" or zero? Look also for code here that shows the same data without testing the state at all.\n${states.join('\n')}`
+            : '',
         hints.length > 0
             ? `## Inconsistent error handling found by static search\nThe same operation is protected in one place and bare in another. Answer each in checks: what happens to the program when it fails here?\n${hints.join('\n')}`
             : '',
@@ -82348,6 +82482,7 @@ function verifyPrompt(candidates, input, shown) {
             cited.set(at.path, (cited.get(at.path) ?? new Set()).add(at.line));
         }
     }
+    const origins = fieldOrigins(input.repo, candidates.flatMap(item => [item, ...item.support]));
     const patches = new Map(input.files.map(file => [file.path, file.patch]));
     const code = [...cited].map(([path, lines]) => {
         const source = sourceLines(input.repo.files.get(path) ?? '');
@@ -82368,7 +82503,10 @@ function verifyPrompt(candidates, input, shown) {
         }
         return `### ${path}\n${rows.join('\n')}`;
     });
-    const related = relatedCode(input.repo, [...cited].map(([path, lines]) => ({ path, lines: [...lines] })), shown, RELATED_CHARS / 2);
+    const related = relatedCode(input.repo, [
+        ...[...cited].map(([path, lines]) => ({ path, lines: [...lines] })),
+        ...origins.map(at => ({ path: at.path, lines: [at.line] }))
+    ], shown, RELATED_CHARS / 2);
     return [
         `## Findings to check\n${candidates
             .map((item, index) => [
@@ -82384,6 +82522,11 @@ function verifyPrompt(candidates, input, shown) {
         ].join('\n'))
             .join('\n\n')}`,
         `## Cited code (untrusted; "+" added, "-" removed by the PR)\n${code.join('\n\n')}`,
+        origins.length > 0
+            ? `## Where the fields used there are filled in (untrusted, text search)\n${origins
+                .map(at => `${at.path}:${at.line}: ${at.text}`)
+                .join('\n')}`
+            : '',
         related
             ? `## Related code found by text search (untrusted, may be incomplete)\n${related}`
             : ''

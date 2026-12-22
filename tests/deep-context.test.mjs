@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {enclosingBlock, findSymbol, hasCaller, parsePatch, relatedCode, renderChangedFile, ShownCode, inconsistentHandling, ignoredFailures} from '../src/deep-context.ts'
+import {enclosingBlock, findSymbol, hasCaller, parsePatch, relatedCode, renderChangedFile, ShownCode, inconsistentHandling, ignoredFailures, unhandledStates, fieldOrigins} from '../src/deep-context.ts'
 
 const snapshot = entries => ({files: new Map(Object.entries(entries)), omitted: new Set()})
 const filler = Array.from({length: 150}, (_, i) => `int unused_${i};`).join('\n')
@@ -116,4 +116,29 @@ test('calls that drop a false result are listed with the failing line', () => {
     'save() fails at a.py:2: return False\n  a.py:5: self.save(1)'
   ])
   assert.deepEqual(ignoredFailures(repo, new ShownCode()), [])
+})
+
+test('tests of only the good state are listed, code that tells states apart is not', () => {
+  const h = 'enum class Link : int {\n  Up, Idle,  // fine\n  Offline\n};\nenum class Color { Red, Green, Blue };'
+  const c = 'int shown(const D& d) {\n  return d.link == Link::Up ? d.count : 0;\n}\nint told(const D& d) {\n  if (d.link == Link::Offline) return -1;\n  return d.link == Link::Up ? d.count : 0;\n}\nvoid given(const D& d) {\n  if (d.link != Link::Up) say(text(d.link, 1));\n}\nbool red(Color k) {\n  return k == Color::Red;\n}'
+  const py = 'class Mode(str, Enum):\n    OK = "ok"\n    BUSY = "busy"\n    FAILED = "failed"\n\ndef total(x):\n    return x.n if x.mode is Mode.OK else 0'
+  const repo = snapshot({'a.h': h, 'a.cpp': c, 'm.py': py, 'link.py': 'class Link(Enum):\n    UP = 1\n    IDLE = 2\n    OFFLINE = 3'})
+  const shown = new ShownCode()
+  for (const [path, text] of [['a.cpp', c], ['m.py', py]]) shown.add(path, {from: 1, to: text.split('\n').length})
+  assert.deepEqual(unhandledStates(repo, shown), [
+    'Link {Up, Idle, Offline}\n  a.cpp:2: return d.link == Link::Up ? d.count : 0;',
+    'Mode {OK, BUSY, FAILED}\n  m.py:7: return x.n if x.mode is Mode.OK else 0'
+  ])
+  assert.deepEqual(unhandledStates(repo, new ShownCode()), [])
+})
+
+test('a field is followed back to the check at the entrance', () => {
+  const repo = snapshot({
+    'view.cpp': 'int left(const D& d) {\n  const char* r = d.resetAt;\n  return r[0] - 48;\n}',
+    'map.cpp': 'void fill(D& d, const S& s) {\n  copy(d.resetAt, s.resetsAt);\n}',
+    'in.cpp': 'bool read(J o, S& s) {\n  return text(o, "resetsAt", 5, s.resetsAt, true);\n}',
+    'tests/in.cpp': 'copy(d.resetAt, "x");'
+  })
+  assert.deepEqual(fieldOrigins(repo, [{path: 'view.cpp', line: 3}]).map(at => `${at.path}:${at.line}`), ['map.cpp:2', 'in.cpp:2'])
+  assert.deepEqual(fieldOrigins(repo, [{path: 'gone.cpp', line: 3}]), [])
 })
