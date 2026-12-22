@@ -5,7 +5,9 @@ permissions:
   pull-requests: write
 
 on:
-  pull_request_target:
+  # GitHub blocks pull_request_target on public repositories by default.
+  # Same-repository pull requests still receive secrets here; forks do not.
+  pull_request:
     types: [opened, synchronize, reopened]
   pull_request_review_comment:
     types: [created]
@@ -36,8 +38,8 @@ jobs:
           echo "::error::Set repository variables LLM_LIGHT_MODEL and LLM_HEAVY_MODEL to model IDs supported by the selected provider."
           exit 1
       # Always execute this local action from trusted base-repository code.
-      # PR head code is untrusted under pull_request_target, which has
-      # write permissions and access to OPENAI_API_KEY.
+      # PR head code is untrusted: this job has write permissions and
+      # access to provider keys.
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository }}
