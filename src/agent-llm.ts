@@ -44,6 +44,7 @@ export interface ReviewUsage extends TokenUsage {
 
 export interface AgentTurn {
   calls: ToolCall[]
+  /** A truncated reply is left out of the history, so it can be retried. */
   stop: 'tools' | 'end' | 'truncated' | 'refused'
   usage: TokenUsage
 }
@@ -184,7 +185,7 @@ function anthropicSession(options: AgentSessionOptions): AgentSession {
             turn.stop = 'truncated'
           }
           // Echo verbatim: thinking blocks are only valid unmodified.
-          if (root.content.length > 0) {
+          if (root.content.length > 0 && turn.stop !== 'truncated') {
             messages.push({role: 'assistant', content: root.content})
           }
           return turn
@@ -306,7 +307,7 @@ function openAiSession(options: AgentSessionOptions): AgentSession {
             echo[key] = message[key]
           }
         }
-        messages.push(echo)
+        if (turn.stop !== 'truncated') messages.push(echo)
         return turn
       })
     }
@@ -395,7 +396,7 @@ function responsesSession(options: AgentSessionOptions): AgentSession {
           }
           if (turn.calls.length > 0) turn.stop = 'tools'
         }
-        items.push(...root.output)
+        if (turn.stop !== 'truncated') items.push(...root.output)
         return turn
       })
     }

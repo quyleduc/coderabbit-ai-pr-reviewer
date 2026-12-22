@@ -80425,7 +80425,7 @@ function anthropicSession(options) {
                     turn.stop = 'truncated';
                 }
                 // Echo verbatim: thinking blocks are only valid unmodified.
-                if (root.content.length > 0) {
+                if (root.content.length > 0 && turn.stop !== 'truncated') {
                     messages.push({ role: 'assistant', content: root.content });
                 }
                 return turn;
@@ -80543,7 +80543,8 @@ function openAiSession(options) {
                         echo[key] = message[key];
                     }
                 }
-                messages.push(echo);
+                if (turn.stop !== 'truncated')
+                    messages.push(echo);
                 return turn;
             });
         }
@@ -80627,7 +80628,8 @@ function responsesSession(options) {
                     if (turn.calls.length > 0)
                         turn.stop = 'tools';
                 }
-                items.push(...root.output);
+                if (turn.stop !== 'truncated')
+                    items.push(...root.output);
                 return turn;
             });
         }
@@ -81103,6 +81105,7 @@ async function runAgent(task) {
     const { session, limits, usage, submitTool } = task;
     let context = task.prompt.length / CHARS_PER_TOKEN;
     let read = 0;
+    let cutOff = false;
     // The last two turns are for submitting, or the whole session is wasted.
     const full = (turn) => turn >= limits.maxTurns - 1 ||
         context >= limits.maxContextTokens ||
@@ -81121,7 +81124,13 @@ async function runAgent(task) {
             context = reply.usage.input + reply.usage.output;
         }
         if (reply.stop === 'truncated') {
-            return { status: 'incomplete', reason: 'output_limit' };
+            // One more chance: the work so far is paid for, and a model that thought
+            // for too long usually can answer when told to be brief.
+            if (cutOff)
+                return { status: 'incomplete', reason: 'output_limit' };
+            cutOff = true;
+            session.addUser(`Your last reply hit the output limit and was lost. Do not analyse further. Call ${submitTool} now, briefly, with what you have established.`);
+            continue;
         }
         if (reply.stop === 'refused') {
             return { status: 'incomplete', reason: 'model_refused' };
@@ -81954,9 +81963,10 @@ Severity: high = normal use reaches it and causes a crash, data loss, exposure o
  */
 const FOCUS = {
     behavior: `## Your focus
-Correctness in normal use: logic, boundaries, contracts between caller and callee, changed or removed behavior, state and concurrency.`,
+Correctness in normal use: logic, boundaries, contracts between caller and callee, changed or removed behavior, state and concurrency.
+For values with a range, walk the code with the lowest value, the highest value and both sides of each threshold, down to what the user finally sees. Check a call whose result is ignored: what if it reports failure? Compare numbers and rules in comments and documents with the code.`,
     failure: `## Your focus
-Only what happens when something outside this code misbehaves. Another reviewer covers normal logic; test and document changes are not shown.
+Only what happens when something outside this code misbehaves. If the changed code meets nothing outside, such as pure calculation or drawing, submit at once with one check that says so. Another reviewer covers normal logic; test and document changes are not shown.
 1. List every place the changed code meets the outside: devices, files, network, other processes, OS or library calls, parsers, user or third-party data.
 2. For each, take the realistic failures: it raises, returns nothing, returns an unexpected type or a partial result, blocks, or disappears halfway.
 3. Follow each failure up through every caller, including unchanged ones, to where it is handled. Check each call site separately: one call inside a try block says nothing about the next.
@@ -82006,11 +82016,12 @@ function deep_review_record(value) {
         ? value
         : null;
 }
-/** Long lines are shown clipped, so accept a quote of the visible part. */
+/** Accepts a whole line, a telling part of it, or its clipped form. */
 function quotes(actual, quote) {
     const wanted = squash(quote);
     const line = squash(actual);
     return (wanted === line ||
+        (wanted.length >= 12 && line.includes(wanted)) ||
         (wanted.length >= 100 && line.startsWith(squash(wanted.replace(/…$/, '')))));
 }
 const squash = (value) => value.trim().replace(/\s+/g, ' ');
@@ -82054,7 +82065,7 @@ function parseCandidate(raw, added, repo) {
     }
     if (typeof item.evidence !== 'string' ||
         !source ||
-        squash(item.evidence) !== squash(source)) {
+        !quotes(source, item.evidence)) {
         throw new Error(`evidence must equal ${path}:${line}, which is: ${source}`);
     }
     const severity = item.severity;
@@ -82062,9 +82073,10 @@ function parseCandidate(raw, added, repo) {
         throw new Error('severity must be high, medium or low');
     }
     const rule = (0,rule_catalog/* canonicalizeRuleId */.O3)(String(item.rule_id ?? ''));
+    let badSupport = 0;
     const support = (Array.isArray(item.support) ? item.support : [])
         .slice(0, 6)
-        .map(rawSupport => {
+        .flatMap(rawSupport => {
         const entry = deep_review_record(rawSupport);
         const at = normalizeRepoPath(String(entry?.path ?? ''));
         const content = sourceLines(repo.files.get(at) ?? '');
@@ -82074,9 +82086,11 @@ function parseCandidate(raw, added, repo) {
             typeof entry?.quote !== 'string' ||
             !entry.quote.trim() ||
             !quotes(actual, entry.quote)) {
-            throw new Error(`support quote does not match ${at}:${number}`);
+            // Not worth another round: the verifier reads the real code anyway.
+            badSupport++;
+            return [];
         }
-        return { path: at, line: number };
+        return [{ path: at, line: number }];
     });
     return {
         path,
@@ -82088,7 +82102,8 @@ function parseCandidate(raw, added, repo) {
         problem: requiredText(item.problem, 'problem', 2000),
         trigger: requiredText(item.trigger, 'trigger', 1000),
         impact: requiredText(item.impact, 'impact', 1000),
-        support
+        support,
+        badSupport
     };
 }
 function formatFinding(item, verified, unused = false) {
@@ -82140,6 +82155,7 @@ function batchFiles(files, maxChars = MAX_BATCH_CHARS) {
     }
     return batches;
 }
+const wantedChecks = (batch) => Math.min(8, 2 * batch.filter(file => isRuntimeCode(file.path)).length);
 function reviewPrompt(input, batch, shown, focus) {
     let spare = Math.min(EXPAND_CHARS, input.maxContextTokens / 2);
     const render = (file) => {
@@ -82186,7 +82202,11 @@ function reviewPrompt(input, batch, shown, focus) {
             ? `## Changed tests, documents and settings (untrusted)\n${rest.join('\n\n')}`
             : '',
         FOCUS[focus],
-        `Trace at least ${Math.min(8, 2 * runtime.length)} different risky points and list them in checks.`,
+        // Pure code has no outside failures to list; asking for some makes a
+        // model search until it runs out of output.
+        focus === 'behavior'
+            ? `Trace at least ${wantedChecks(batch)} different risky points and list them in checks.`
+            : '',
         hints.length > 0
             ? `## Inconsistent error handling found by static search\nThe same operation is protected in one place and bare in another. Answer each in checks: what happens to the program when it fails here?\n${hints.join('\n')}`
             : '',
@@ -82242,7 +82262,9 @@ function verifyPrompt(candidates, input, shown) {
             `Problem: ${item.problem}`,
             `Trigger: ${item.trigger}`,
             `Impact: ${item.impact}`,
-            `Support: ${item.support.map(at => `${at.path}:${at.line}`).join(', ') || 'none'}`
+            `Support: ${item.support.map(at => `${at.path}:${at.line}`).join(', ') || 'none'}${item.badSupport > 0
+                ? ` (${item.badSupport} more quoted lines do not exist in the source; be sceptical)`
+                : ''}`
         ].join('\n'))
             .join('\n\n')}`,
         `## Cited code (untrusted; "+" added, "-" removed by the PR)\n${code.join('\n\n')}`,
@@ -82353,16 +82375,16 @@ async function runDeepReview(input) {
         let corrections = 0;
         let latest;
         // Small models skip the investigation unless an empty one is refused.
-        const wantedChecks = Math.min(8, 2 * batch.filter(file => isRuntimeCode(file.path)).length);
+        let minChecks = 0;
         let askedForChecks = false;
         let unavailable = false;
         const onSubmit = (raw) => {
             const checks = Array.isArray(raw.checks) ? raw.checks : [];
-            if (checks.length < wantedChecks && !askedForChecks) {
+            if (checks.length < minChecks && !askedForChecks) {
                 askedForChecks = true;
                 return {
                     ok: false,
-                    feedback: `Only ${checks.length} checks. Trace at least ${wantedChecks} different risky points in the code first, then submit checks and findings together.`
+                    feedback: `Only ${checks.length} checks. Trace at least ${minChecks} different risky points in the code first, then submit checks and findings together.`
                 };
             }
             if (!Array.isArray(raw.findings)) {
@@ -82397,6 +82419,8 @@ async function runDeepReview(input) {
                 overflow: raw.findings.length > MAX_FINDINGS_PER_BATCH
             };
             // Allow two corrections, then keep the valid findings and drop the rest.
+            if (problems.length > 0)
+                log(`Not accepted: ${problems.join('; ')}`);
             if (problems.length > 0 && corrections++ < 2) {
                 return {
                     ok: false,
@@ -82414,6 +82438,10 @@ async function runDeepReview(input) {
             corrections = 0;
             latest = undefined;
             askedForChecks = false;
+            minChecks =
+                focus === 'behavior'
+                    ? wantedChecks(batch)
+                    : Math.min(1, wantedChecks(batch));
             const label = focus === 'failure' ? 'failure pass: ' : '';
             try {
                 const outcome = await runAgent({

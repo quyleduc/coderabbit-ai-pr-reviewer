@@ -45,6 +45,7 @@ export async function runAgent<T>(
   const {session, limits, usage, submitTool} = task
   let context = task.prompt.length / CHARS_PER_TOKEN
   let read = 0
+  let cutOff = false
   // The last two turns are for submitting, or the whole session is wasted.
   const full = (turn: number): boolean =>
     turn >= limits.maxTurns - 1 ||
@@ -64,7 +65,14 @@ export async function runAgent<T>(
       context = reply.usage.input + reply.usage.output
     }
     if (reply.stop === 'truncated') {
-      return {status: 'incomplete', reason: 'output_limit'}
+      // One more chance: the work so far is paid for, and a model that thought
+      // for too long usually can answer when told to be brief.
+      if (cutOff) return {status: 'incomplete', reason: 'output_limit'}
+      cutOff = true
+      session.addUser(
+        `Your last reply hit the output limit and was lost. Do not analyse further. Call ${submitTool} now, briefly, with what you have established.`
+      )
+      continue
     }
     if (reply.stop === 'refused') {
       return {status: 'incomplete', reason: 'model_refused'}

@@ -128,6 +128,8 @@ interface Candidate {
   trigger: string
   impact: string
   support: Support[]
+  /** Supporting quotes that are not in the source, so not passed on. */
+  badSupport: number
 }
 
 export interface DeepReviewResult {
@@ -295,9 +297,10 @@ Severity: high = normal use reaches it and causes a crash, data loss, exposure o
  */
 const FOCUS = {
   behavior: `## Your focus
-Correctness in normal use: logic, boundaries, contracts between caller and callee, changed or removed behavior, state and concurrency.`,
+Correctness in normal use: logic, boundaries, contracts between caller and callee, changed or removed behavior, state and concurrency.
+For values with a range, walk the code with the lowest value, the highest value and both sides of each threshold, down to what the user finally sees. Check a call whose result is ignored: what if it reports failure? Compare numbers and rules in comments and documents with the code.`,
   failure: `## Your focus
-Only what happens when something outside this code misbehaves. Another reviewer covers normal logic; test and document changes are not shown.
+Only what happens when something outside this code misbehaves. If the changed code meets nothing outside, such as pure calculation or drawing, submit at once with one check that says so. Another reviewer covers normal logic; test and document changes are not shown.
 1. List every place the changed code meets the outside: devices, files, network, other processes, OS or library calls, parsers, user or third-party data.
 2. For each, take the realistic failures: it raises, returns nothing, returns an unexpected type or a partial result, blocks, or disappears halfway.
 3. Follow each failure up through every caller, including unchanged ones, to where it is handled. Check each call site separately: one call inside a try block says nothing about the next.
@@ -355,12 +358,13 @@ function record(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-/** Long lines are shown clipped, so accept a quote of the visible part. */
+/** Accepts a whole line, a telling part of it, or its clipped form. */
 function quotes(actual: string, quote: string): boolean {
   const wanted = squash(quote)
   const line = squash(actual)
   return (
     wanted === line ||
+    (wanted.length >= 12 && line.includes(wanted)) ||
     (wanted.length >= 100 && line.startsWith(squash(wanted.replace(/…$/, ''))))
   )
 }
@@ -419,7 +423,7 @@ function parseCandidate(
   if (
     typeof item.evidence !== 'string' ||
     !source ||
-    squash(item.evidence) !== squash(source)
+    !quotes(source, item.evidence)
   ) {
     throw new Error(`evidence must equal ${path}:${line}, which is: ${source}`)
   }
@@ -428,9 +432,10 @@ function parseCandidate(
     throw new Error('severity must be high, medium or low')
   }
   const rule = canonicalizeRuleId(String(item.rule_id ?? ''))
+  let badSupport = 0
   const support = (Array.isArray(item.support) ? item.support : [])
     .slice(0, 6)
-    .map(rawSupport => {
+    .flatMap(rawSupport => {
       const entry = record(rawSupport)
       const at = normalizeRepoPath(String(entry?.path ?? ''))
       const content = sourceLines(repo.files.get(at) ?? '')
@@ -447,9 +452,11 @@ function parseCandidate(
         !entry.quote.trim() ||
         !quotes(actual, entry.quote)
       ) {
-        throw new Error(`support quote does not match ${at}:${number}`)
+        // Not worth another round: the verifier reads the real code anyway.
+        badSupport++
+        return []
       }
-      return {path: at, line: number}
+      return [{path: at, line: number}]
     })
   return {
     path,
@@ -461,7 +468,8 @@ function parseCandidate(
     problem: requiredText(item.problem, 'problem', 2000),
     trigger: requiredText(item.trigger, 'trigger', 1000),
     impact: requiredText(item.impact, 'impact', 1000),
-    support
+    support,
+    badSupport
   }
 }
 
@@ -522,6 +530,9 @@ export function batchFiles(
   }
   return batches
 }
+
+const wantedChecks = (batch: readonly DeepFile[]): number =>
+  Math.min(8, 2 * batch.filter(file => isRuntimeCode(file.path)).length)
 
 function reviewPrompt(
   input: DeepReviewInput,
@@ -589,10 +600,13 @@ function reviewPrompt(
         )}`
       : '',
     FOCUS[focus],
-    `Trace at least ${Math.min(
-      8,
-      2 * runtime.length
-    )} different risky points and list them in checks.`,
+    // Pure code has no outside failures to list; asking for some makes a
+    // model search until it runs out of output.
+    focus === 'behavior'
+      ? `Trace at least ${wantedChecks(
+          batch
+        )} different risky points and list them in checks.`
+      : '',
     hints.length > 0
       ? `## Inconsistent error handling found by static search\nThe same operation is protected in one place and bare in another. Answer each in checks: what happens to the program when it fails here?\n${hints.join(
           '\n'
@@ -667,6 +681,10 @@ function verifyPrompt(
           `Impact: ${item.impact}`,
           `Support: ${
             item.support.map(at => `${at.path}:${at.line}`).join(', ') || 'none'
+          }${
+            item.badSupport > 0
+              ? ` (${item.badSupport} more quoted lines do not exist in the source; be sceptical)`
+              : ''
           }`
         ].join('\n')
       )
@@ -802,21 +820,18 @@ export async function runDeepReview(
     let corrections = 0
     let latest: Submission | undefined
     // Small models skip the investigation unless an empty one is refused.
-    const wantedChecks = Math.min(
-      8,
-      2 * batch.filter(file => isRuntimeCode(file.path)).length
-    )
+    let minChecks = 0
     let askedForChecks = false
     let unavailable = false
     const onSubmit = (
       raw: Record<string, unknown>
     ): SubmitCheck<Submission> => {
       const checks = Array.isArray(raw.checks) ? raw.checks : []
-      if (checks.length < wantedChecks && !askedForChecks) {
+      if (checks.length < minChecks && !askedForChecks) {
         askedForChecks = true
         return {
           ok: false,
-          feedback: `Only ${checks.length} checks. Trace at least ${wantedChecks} different risky points in the code first, then submit checks and findings together.`
+          feedback: `Only ${checks.length} checks. Trace at least ${minChecks} different risky points in the code first, then submit checks and findings together.`
         }
       }
       if (!Array.isArray(raw.findings)) {
@@ -853,6 +868,7 @@ export async function runDeepReview(
         overflow: raw.findings.length > MAX_FINDINGS_PER_BATCH
       }
       // Allow two corrections, then keep the valid findings and drop the rest.
+      if (problems.length > 0) log(`Not accepted: ${problems.join('; ')}`)
       if (problems.length > 0 && corrections++ < 2) {
         return {
           ok: false,
@@ -875,6 +891,10 @@ export async function runDeepReview(
       corrections = 0
       latest = undefined
       askedForChecks = false
+      minChecks =
+        focus === 'behavior'
+          ? wantedChecks(batch)
+          : Math.min(1, wantedChecks(batch))
       const label = focus === 'failure' ? 'failure pass: ' : ''
       try {
         const outcome = await runAgent({

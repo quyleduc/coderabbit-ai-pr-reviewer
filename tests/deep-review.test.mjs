@@ -45,7 +45,7 @@ async function run(protocol, script, overrides = {}) {
     const step = queue.shift()
     if (step === undefined) throw new Error('script exhausted')
     if (typeof step === 'number') return {ok: false, status: step, json: async () => ({})}
-    return {ok: true, status: 200, json: async () => wire[protocol](step)}
+    return {ok: true, status: 200, json: async () => step.raw ?? wire[protocol](step)}
   }
   const result = await runDeepReview({
     title: 't', description: 'd', files: [{path: 'src/run.c', patch}], unreviewable: [],
@@ -125,10 +125,44 @@ test('bad evidence is sent back, and valid findings survive repeated bad ones', 
   assert.equal(result.invalid, 1)
 })
 
-test('invented supporting code is refused', async () => {
+test('invented supporting code is dropped and the verifier is told, without another turn', async () => {
   const fake = {...finding, support: [{path: 'src/config.c', line: 1, quote: 'return malloc(8);'}]}
-  const {requests} = await run(P, [[review([fake])], [review([])]])
-  assert.match(requests[1].body.messages.at(-1).content, /support quote does not match src\/config\.c:1/)
+  const {result, requests} = await run(P, [[review([fake])], [verdict('confirmed')]])
+  assert.match(requests[1].body.messages[1].content, /Support: none \(1 more quoted lines do not exist/)
+  assert.doesNotMatch(result.findings[0].message, /See also/)
+})
+
+test('a telling part of a line is a valid quote, a short one is not', async () => {
+  const part = {...finding, evidence: 'get_config()->timeout'}
+  const {result} = await run(P, [[review([part])], [verdict('confirmed')]])
+  assert.equal(result.findings.length, 1)
+  const short = await run(P, [[review([{...finding, evidence: 'return'}])], [review([])]])
+  assert.match(short.requests[1].body.messages.at(-1).content, /evidence must equal/)
+})
+
+const cut = {
+  'anthropic-messages': {stop_reason: 'max_tokens', content: [{type: 'text', text: 'CUT'}]},
+  'openai-chat-completions': {choices: [{finish_reason: 'length', message: {content: 'CUT', tool_calls: [{id: 'x', function: {name: 'submit_review', arguments: '{"a'}}]}}]},
+  'openai-responses': {status: 'incomplete', incomplete_details: {reason: 'max_output_tokens'}, output: [{type: 'message', content: 'CUT'}]}
+}
+for (const protocol of Object.keys(wire)) {
+  test(`${protocol}: a cut-off reply is dropped and retried once`, async () => {
+    const {result, requests} = await run(protocol, [{raw: cut[protocol]}, [review([])]])
+    const sent = JSON.stringify(requests[1].body)
+    assert.match(sent, /hit the output limit/)
+    assert.doesNotMatch(sent, /CUT/)
+    assert.deepEqual(result.incomplete, [])
+    const twice = await run(protocol, [{raw: cut[protocol]}, {raw: cut[protocol]}])
+    assert.deepEqual(twice.result.incomplete, ['src/run.c (output_limit)'])
+  })
+}
+
+test('only the behavior pass must list several checks', async () => {
+  const one = ['submit_review', {checks: checks.slice(0, 1), summary: 's', findings: []}]
+  const {result, requests} = await run(P, [[review([])], [one]], {passes: 2})
+  assert.deepEqual(result.incomplete, [])
+  assert.match(requests[0].body.messages[1].content, /Trace at least 2/)
+  assert.doesNotMatch(requests[1].body.messages[1].content, /Trace at least/)
 })
 
 test('verifier failure keeps the finding but labels it', async () => {
