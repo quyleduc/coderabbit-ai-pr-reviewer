@@ -18,7 +18,7 @@
 
 - Provider errors, rate limits, timeouts, incomplete file lists, oversized diffs, and invalid model output produce an inconclusive result.
 - Do not treat missing or invalid output as a clean verdict.
-- Retry transient transport failures at most once with bounded backoff. Do not retry HTTP 429 for FreeModel.
+- Retry transient transport failures at most once with bounded backoff. Do not retry HTTP 429 for free-tier providers.
 - Never log API keys, prompts, raw provider responses, or untrusted PR text. Store only validated findings and bounded error codes in artifacts.
 
 ## Promotion gates
