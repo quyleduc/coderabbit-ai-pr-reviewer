@@ -71,7 +71,8 @@ async function run(): Promise<void> {
     reviewMode,
     getInput('deep_max_output_tokens'),
     getInput('deep_context_tokens'),
-    getInput('deep_passes')
+    getInput('deep_passes'),
+    getInput('deep_suggest_fixes').trim().toLowerCase() === 'true'
   )
 
   // print options

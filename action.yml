@@ -167,6 +167,12 @@ inputs:
       'Review passes in deep mode. 2 adds a separate pass over failure paths; 1
       costs roughly half as much.'
     default: '2'
+  deep_suggest_fixes:
+    required: false
+    description:
+      'Post one-click fixes in deep mode. Only for strong models: smaller ones
+      propose changes that add new bugs.'
+    default: 'false'
   llm_provider:
     required: false
     description:

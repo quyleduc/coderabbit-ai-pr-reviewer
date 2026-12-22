@@ -42,6 +42,7 @@ export class Options {
   deepMaxOutputTokens: number
   deepContextTokens: number
   deepPasses: 1 | 2
+  deepSuggestFixes: boolean
 
   constructor(
     debug: boolean,
@@ -66,7 +67,8 @@ export class Options {
     reviewMode = 'fast',
     deepMaxOutputTokens = '16000',
     deepContextTokens = '128000',
-    deepPasses = '2'
+    deepPasses = '2',
+    deepSuggestFixes = false
   ) {
     this.reviewMode = reviewMode === 'deep' ? 'deep' : 'fast'
     this.deepMaxOutputTokens = parseIntWithFallback(
@@ -74,6 +76,7 @@ export class Options {
       16000,
       1024
     )
+    this.deepSuggestFixes = deepSuggestFixes
     this.deepPasses = deepPasses.trim() === '1' ? 1 : 2
     this.deepContextTokens = parseIntWithFallback(
       deepContextTokens,

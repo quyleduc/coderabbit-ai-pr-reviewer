@@ -12,6 +12,13 @@ export function shadowOutcome(result: {
   return result.filesReviewed > 0 || harmless ? 'warning' : 'failed'
 }
 
+/** Only trouble that the next file would meet as well ends the run. */
+export function stopsShadow(code: string): boolean {
+  return /^(?:provider_rate_limit|provider_http_4\d\d|github_|stale_pr)/.test(
+    code
+  )
+}
+
 /**
  * Map internal shadow-evaluation failures to bounded public diagnostics.
  * Never return provider, PR, patch, or exception text.
