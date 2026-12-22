@@ -1890,7 +1890,7 @@ __nccwpck_require__.r(__webpack_exports__);
 /* harmony import */ var _octokit__WEBPACK_IMPORTED_MODULE_5__ = __nccwpck_require__(1150);
 /* harmony import */ var _options__WEBPACK_IMPORTED_MODULE_6__ = __nccwpck_require__(8259);
 /* harmony import */ var _prompts__WEBPACK_IMPORTED_MODULE_7__ = __nccwpck_require__(9243);
-/* harmony import */ var _review__WEBPACK_IMPORTED_MODULE_8__ = __nccwpck_require__(6941);
+/* harmony import */ var _review__WEBPACK_IMPORTED_MODULE_8__ = __nccwpck_require__(7388);
 /* harmony import */ var _review_comment__WEBPACK_IMPORTED_MODULE_9__ = __nccwpck_require__(2046);
 
 
@@ -3576,7 +3576,7 @@ async function runStructuredReviewWithRepair(reviewPrompt, validate, chat, onRep
 
 /***/ }),
 
-/***/ 6941:
+/***/ 7388:
 /***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
 
 "use strict";
@@ -5529,6 +5529,74 @@ function fieldOrigins(repo, cited, limit = 12) {
     return found;
 }
 
+;// CONCATENATED MODULE: ./lib/deep-fix.js
+/** Checks a proposed replacement before it may become a one-click commit. */
+const MAX_FIX_LINES = 10;
+const MAX_FIX_CHARS = 2000;
+/** Control, bidirectional and zero-width characters can hide what a line does. */
+const HIDDEN = 
+// eslint-disable-next-line no-control-regex
+/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
+const leading = (line) => /^[ \t]*/.exec(line)[0];
+/** Net opened brackets of each kind; a cut-off fix changes one of them. */
+function bracketBalance(code) {
+    const count = (char) => code.split(char).length;
+    return [
+        ['(', ')'],
+        ['[', ']'],
+        ['{', '}']
+    ]
+        .map(([open, close]) => count(open) - count(close))
+        .join();
+}
+/** Returns null for anything doubtful: the finding is useful without it. */
+function parseFix(raw, anchor, added, content) {
+    if (raw === null || typeof raw !== 'object')
+        return null;
+    const item = raw;
+    const startLine = Number(item.start_line);
+    const endLine = Number(item.end_line);
+    if (!Number.isSafeInteger(startLine) ||
+        !Number.isSafeInteger(endLine) ||
+        startLine > anchor ||
+        endLine < anchor ||
+        endLine - startLine >= MAX_FIX_LINES ||
+        typeof item.code !== 'string' ||
+        item.code.length > MAX_FIX_CHARS ||
+        // GitHub inserts the text as it is, which would mix line endings.
+        content.includes('\r')) {
+        return null;
+    }
+    for (let line = startLine; line <= endLine; line++) {
+        if (!added.has(line))
+            return null;
+    }
+    const old = content.split('\n').slice(startLine - 1, endLine);
+    let lines = item.code.replace(/\r\n/g, '\n').replace(/\n+$/, '').split('\n');
+    // Models often drop the indentation of a quoted fragment.
+    const indent = leading(old[0]);
+    if (indent && leading(lines[0]) === '') {
+        lines = lines.map(line => (line.trim() ? indent + line : ''));
+    }
+    const code = lines.join('\n');
+    const before = old.join('\n');
+    if (!code.trim() ||
+        lines.length > MAX_FIX_LINES * 2 ||
+        HIDDEN.test(code) ||
+        /coderabbit:/i.test(code) ||
+        code.replace(/\s+/g, '') === before.replace(/\s+/g, '') ||
+        bracketBalance(code) !== bracketBalance(before)) {
+        return null;
+    }
+    return { startLine, endLine, code };
+}
+/** The fence is longer than any run of backticks, so code cannot end it. */
+function renderFix(fix) {
+    const runs = fix.code.match(/`+/g) ?? [];
+    const fence = '`'.repeat(Math.max(3, ...runs.map(run => run.length + 1)));
+    return `${fence}suggestion\n${fix.code}\n${fence}`;
+}
+
 // EXTERNAL MODULE: ./lib/review-protocol.js
 var review_protocol = __nccwpck_require__(3123);
 // EXTERNAL MODULE: ./lib/rule-catalog.js
@@ -5542,6 +5610,8 @@ var rule_catalog = __nccwpck_require__(9574);
 
 // eslint-disable-next-line import/extensions
 
+
+// eslint-disable-next-line import/extensions
 
 
 
@@ -5660,8 +5730,28 @@ const SUBMIT_REVIEW = {
                         line: integer('Line number'),
                         quote: deep_review_text('Exact source text of that line')
                     })
+                },
+                fix: {
+                    ...object({
+                        // eslint-disable-next-line camelcase
+                        start_line: integer('First added line to replace'),
+                        // eslint-disable-next-line camelcase
+                        end_line: integer('Last added line to replace, at most 10 lines'),
+                        code: deep_review_text('Full replacement for exactly these lines, with indentation, without line numbers or "+"')
+                    }),
+                    description: 'Optional. Only if replacing these added lines, which include "line", fully fixes the defect.'
                 }
-            })
+            }, [
+                'path',
+                'line',
+                'evidence',
+                'severity',
+                'rule_id',
+                'problem',
+                'trigger',
+                'impact',
+                'support'
+            ])
         }
     })
 };
@@ -5680,6 +5770,11 @@ const SUBMIT_VERDICTS = {
                 duplicate_of: integer('Number of an earlier finding that the same fix would solve, else 0'),
                 // eslint-disable-next-line camelcase
                 reached_by: deep_review_text('path:line in this repository, or the everyday outside event, that sets it off; "nothing" if it needs values or calls that do not occur here'),
+                // eslint-disable-next-line camelcase
+                fix_works: {
+                    type: 'boolean',
+                    description: 'true only if the proposed fix can be applied as it is; false if there is none'
+                },
                 reason: deep_review_text('The code that decides it')
             })
         }
@@ -5724,7 +5819,7 @@ Report only defects this PR introduces or exposes, that you can prove from code 
 
 ${JUDGEMENT}
 
-If a defect shows up in an unchanged file, anchor it to the added line that causes it and list the other location in support. If only deleted lines cause it and no added line fits, describe it in the summary.
+If a defect shows up in an unchanged file, anchor it to the added line that causes it and list the other location in support. Give a fix only when a short replacement of added lines is complete: it compiles as it stands, keeps the intended behavior and needs no other edit, import or decision. Otherwise leave fix out. If only deleted lines cause it and no added line fits, describe it in the summary.
 
 Defect catalog for rule_id:
 ${(0,rule_catalog/* renderReviewRuleCatalog */.S$)()}
@@ -5742,6 +5837,8 @@ Verdict "confirmed": you traced the trigger to the impact in the code. Verdict "
 
 ${JUDGEMENT}
 Give the severity you can justify from the code; it may be lower than claimed.
+
+Some findings carry a proposed fix that the author could commit with one click. Set fix_works to true only if replacing exactly those lines compiles, removes the defect, uses only names that exist there, and breaks nothing else. A wrong fix does not make the finding wrong; set fix_works to false.
 
 Finish by calling submit_verdicts with one verdict for every finding.`;
 }
@@ -5840,10 +5937,11 @@ function parseCandidate(raw, added, repo) {
         trigger: requiredText(item.trigger, 'trigger', 1000),
         impact: requiredText(item.impact, 'impact', 1000),
         support,
-        badSupport
+        badSupport,
+        fix: parseFix(item.fix, line, lines.texts, repo.files.get(path) ?? '')
     };
 }
-function formatFinding(item, verified, unused = false) {
+function formatFinding(item, verified, unused = false, fix = null) {
     const parts = [
         `**${item.severity.toUpperCase()} / ${item.ruleId}**`,
         item.problem,
@@ -5859,6 +5957,8 @@ function formatFinding(item, verified, unused = false) {
     }
     if (!verified)
         parts.push('_Not independently verified._');
+    if (fix)
+        parts.push(renderFix(fix));
     const marker = item.uniqueEvidence
         ? `<!-- coderabbit:deep-finding-v1:${(0,external_node_crypto_.createHash)('sha256')
             .update(JSON.stringify([item.path, item.ruleId, squash(item.evidence)]))
@@ -5868,8 +5968,9 @@ function formatFinding(item, verified, unused = false) {
         parts.push(marker);
     return {
         path: item.path,
-        startLine: item.line,
-        endLine: item.line,
+        // A suggestion replaces exactly the lines its comment is attached to.
+        startLine: fix?.startLine ?? item.line,
+        endLine: fix?.endLine ?? item.line,
         severity: item.severity,
         ...(item.uniqueEvidence ? { evidence: item.evidence } : {}),
         message: parts.join('\n\n'),
@@ -6025,7 +6126,10 @@ function verifyPrompt(candidates, input, shown) {
             `Impact: ${item.impact}`,
             `Support: ${item.support.map(at => `${at.path}:${at.line}`).join(', ') || 'none'}${item.badSupport > 0
                 ? ` (${item.badSupport} more quoted lines do not exist in the source; be sceptical)`
-                : ''}`
+                : ''}`,
+            item.fix
+                ? `Proposed fix, replaces lines ${item.fix.startLine}-${item.fix.endLine}:\n${item.fix.code}`
+                : 'Proposed fix: none'
         ].join('\n'))
             .join('\n\n')}`,
         `## Cited code (untrusted; "+" added, "-" removed by the PR)\n${code.join('\n\n')}`,
@@ -6308,6 +6412,7 @@ async function runDeepReview(input) {
                                 confidence: Number(entry.confidence ?? 100),
                                 duplicateOf: Number(entry.duplicate_of ?? 0),
                                 severity: entry.severity,
+                                fixWorks: entry.fix_works === true,
                                 unreached: /^\W*(?:nothing|none|n\/a|không)\b/i.test(String(entry.reached_by ?? ''))
                             });
                         }
@@ -6364,7 +6469,7 @@ async function runDeepReview(input) {
             }
             // Models overrate code that nothing calls; that much can be checked.
             const unused = judged === 'high' && hasCaller(repo, item.path, item.line) === false;
-            result.findings.push(formatFinding({ ...item, severity: unused ? 'medium' : judged }, verdict !== undefined, unused));
+            result.findings.push(formatFinding({ ...item, severity: unused ? 'medium' : judged }, verdict !== undefined, unused, verdict?.fixWorks ? item.fix : null));
         }
         return result;
     };
