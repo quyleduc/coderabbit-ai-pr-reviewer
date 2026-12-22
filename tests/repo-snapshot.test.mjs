@@ -5,7 +5,7 @@ import {mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:f
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {gzipSync} from 'node:zlib'
-import {grep, listFiles, parseRepoArchive, renderLines} from '../src/repo-snapshot.ts'
+import {grep, listFiles, parseRepoArchive, renderLines, normalizeRepoPath} from '../src/repo-snapshot.ts'
 
 function archive(format) {
   const root = mkdtempSync(join(tmpdir(), 'snap-'))
@@ -64,4 +64,9 @@ test('root spellings work, unknown paths fail and unsearchable files are disclos
   assert.throws(() => grep(repo, 'init', 'scr'), /No such file or directory/)
   assert.match(grep(repo, 'init(', '', true), /a\.c:1/)
   assert.match(grep(repo, '->timeout', '', true), /a\.c:2/)
+})
+
+test('a path cannot climb out of the repository', () => {
+  assert.equal(normalizeRepoPath('../../../../user/repos'), 'user/repos')
+  assert.equal(normalizeRepoPath('./a/../b.c'), 'a/b.c')
 })

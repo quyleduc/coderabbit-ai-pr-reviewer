@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {gzipSync} from 'node:zlib'
 import {collectDeepInput, hasHiddenChange, isDataTable} from '../src/deep-collect.ts'
-import {listSection, plainText} from '../src/deep-text.ts'
+import {fitSections, listSection, plainText} from '../src/deep-text.ts'
 
 function tarball(entries) {
   const blocks = Object.entries(entries).flatMap(([path, text]) => {
@@ -70,4 +70,26 @@ test('long number tables are recognised, code and short tables are not', () => {
   const started = Date.now()
   isDataTable(rows('0xAB,'.repeat(2000) + 'g', 200))
   assert.ok(Date.now() - started < 1000)
+})
+
+test('one line of real code makes a number table reviewable, added or removed', () => {
+  const rows = Array.from({length: 300}, () => '+  0x01,0x02,').join('\n')
+  const frame = '@@ -0,0 +1,9 @@\n+// Generated\n+#include "a.h"\n+namespace fonts {\n+static const uint8_t k[] = {\n'
+  assert.equal(isDataTable(`${frame}${rows}\n+};\n+}  // namespace fonts`), true)
+  for (const line of ['+system(user_input);', '-check(user);', '+} system(x);', '+static int k[] = {run(x)};', '+*p = 0x10 + q;', '+#define N run()'])
+    assert.equal(isDataTable(`${frame}${rows}\n${line}`), false, line)
+})
+
+test('a cut tree listing is admitted and does not fail a pure rename', () => {
+  const file = {...silent, filename: 'new.c', previous_filename: 'old.c', sha: 's1'}
+  assert.equal(hasHiddenChange({...file, status: 'renamed'}, null), false)
+  assert.equal(hasHiddenChange({...file, status: 'modified'}, null), true)
+})
+
+test('all lists together stay below the comment limit', () => {
+  const rows = Array.from({length: 80}, () => '<'.repeat(400))
+  const text = fitSections(max => Array.from({length: 6}, () => listSection('L', rows, 400, max)).join(''))
+  assert.ok(text.length <= 40000)
+  assert.match(text, /\(80\)/)
+  assert.match(fitSections(max => listSection('L', rows.map(() => 'a'), 400, max)), /and 30 more/)
 })

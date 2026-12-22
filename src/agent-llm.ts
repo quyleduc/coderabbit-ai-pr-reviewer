@@ -208,7 +208,11 @@ function openAiSession(options: AgentSessionOptions): AgentSession {
   let cacheKey: string | undefined
   return {
     addUser(text) {
-      messages.push({role: 'user', content: text})
+      const last = messages[messages.length - 1]
+      // Mistral documents no user turn directly after tool results.
+      if (isMistral && last.role === 'tool') {
+        last.content = `${last.content}\n\n[${text}]`
+      } else messages.push({role: 'user', content: text})
     },
     addToolResults(results, note) {
       for (const [index, result] of results.entries()) {
@@ -299,8 +303,22 @@ function openAiSession(options: AgentSessionOptions): AgentSession {
           for (const call of turn.calls) toolNames.set(call.id, call.name)
         }
         const echo: Json = {role: 'assistant', content: message.content ?? ''}
-        // eslint-disable-next-line camelcase
-        if (rawCalls.length > 0) echo.tool_calls = rawCalls
+
+        if (rawCalls.length > 0) {
+          // Some servers parse replayed arguments and refuse broken JSON.
+          // eslint-disable-next-line camelcase
+          echo.tool_calls = rawCalls.map((rawCall, index) =>
+            turn.calls[index]?.input === null
+              ? {
+                  ...record(rawCall),
+                  function: {
+                    ...record(record(rawCall)?.function),
+                    arguments: '{}'
+                  }
+                }
+              : rawCall
+          )
+        }
         // Reasoning models behind compatible APIs may need these replayed.
         for (const key of ['reasoning_content', 'reasoning_details']) {
           if (message[key] !== undefined && message[key] !== null) {
@@ -316,6 +334,7 @@ function openAiSession(options: AgentSessionOptions): AgentSession {
 
 function responsesSession(options: AgentSessionOptions): AgentSession {
   const items: unknown[] = []
+  let replayReasoning = true
   const url = endpoint(baseUrl(options.connection.apiBaseUrl), 'responses')
   return {
     addUser(text) {
@@ -355,9 +374,9 @@ function responsesSession(options: AgentSessionOptions): AgentSession {
         input: items,
         // Stateless, so reasoning has to travel with the history.
         store: false,
-        include: ['reasoning.encrypted_content']
+        ...(replayReasoning ? {include: ['reasoning.encrypted_content']} : {})
       }
-      return postJson(url, headers, JSON.stringify(body), options, raw => {
+      const read = (raw: unknown): AgentTurn => {
         const root = record(raw)
         if (!root || !Array.isArray(root.output)) {
           throw new Error('Responses API returned no output')
@@ -396,9 +415,31 @@ function responsesSession(options: AgentSessionOptions): AgentSession {
           }
           if (turn.calls.length > 0) turn.stop = 'tools'
         }
-        if (turn.stop !== 'truncated') items.push(...root.output)
+        if (turn.stop !== 'truncated') {
+          const broken = new Set(
+            turn.calls.filter(call => call.input === null).map(call => call.id)
+          )
+          items.push(
+            ...root.output.map(output => {
+              const item = record(output)
+              return item?.type === 'function_call' &&
+                broken.has(String(item.call_id))
+                ? {...item, arguments: '{}'}
+                : output
+            })
+          )
+        }
         return turn
-      })
+      }
+      try {
+        return await postJson(url, headers, JSON.stringify(body), options, read)
+      } catch (error) {
+        // Models without reasoning refuse the option; only the first turn asks.
+        const refused = (error as Error).message === 'LLM HTTP 400'
+        if (!refused || !replayReasoning || items.length > 1) throw error
+        replayReasoning = false
+        return this.next()
+      }
     }
   }
 }

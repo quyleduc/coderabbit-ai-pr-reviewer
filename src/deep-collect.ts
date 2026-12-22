@@ -12,6 +12,14 @@ import {parseRepoArchive, type RepoSnapshot} from './repo-snapshot.ts'
 const MAX_GUIDELINE_CHARS = 12000
 const GUIDELINE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md']
 const EMPTY_BLOB = 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'
+/** What may surround a table: comments, includes, namespaces, declarations. */
+const TABLE_FRAME = [
+  /^[+-]\s*\/\/.*[^\\]$/,
+  /^[+-]\s*#\s*(?:pragma|include)\b.*$/,
+  /^[+-]\s*namespace(?:\s+\w+)?\s*\{$/,
+  /^[+-]\s*\}[\s;]*\/\/.*[^\\]$/,
+  /^[+-][\w\s:*[\]]+=\s*[{[][\w\s,.{}&-]*;?$/
+]
 const BINARY_FILE =
   /\.(?:png|jpe?g|gif|bmp|ico|webp|tiff?|pdf|zip|gz|tgz|xz|bz2|7z|rar|jar|wasm|bin|hex|elf|exe|dll|so|dylib|a|o|lib|obj|class|pyc|ttf|otf|woff2?|eot|mp[34]|wav|ogg|flac|avi|mov|webm|docx?|xlsx?|pptx?|db|sqlite)$/i
 
@@ -21,9 +29,9 @@ export interface RepoReader {
   archive(sha: string): Promise<Uint8Array>
   // eslint-disable-next-line no-unused-vars
   mergeBase(base: string, head: string): Promise<string>
-  /** Blob SHA by path for every file in the commit. */
+  /** Blob SHA by path for every file, or null if GitHub cut the list. */
   // eslint-disable-next-line no-unused-vars
-  blobs(sha: string): Promise<ReadonlyMap<string, string>>
+  blobs(sha: string): Promise<ReadonlyMap<string, string> | null>
   // eslint-disable-next-line no-unused-vars
   content(path: string, sha: string): Promise<string | null>
 }
@@ -51,11 +59,13 @@ export interface CollectedInput {
  */
 export function hasHiddenChange(
   file: DeepSourceFile,
-  baseBlobs: ReadonlyMap<string, string>
+  baseBlobs: ReadonlyMap<string, string> | null
 ): boolean {
   if (file.additions !== 0 || file.deletions !== 0) return true
   if (file.status === 'removed' || file.sha === EMPTY_BLOB) return false
-  const before = baseBlobs.get(file.previous_filename ?? file.filename)
+  // Without the list, take GitHub's word that a rename changed nothing.
+  if (baseBlobs === null && file.status === 'renamed') return false
+  const before = baseBlobs?.get(file.previous_filename ?? file.filename)
   if (before !== undefined && before === file.sha) return false
   return !BINARY_FILE.test(file.filename)
 }
@@ -65,15 +75,20 @@ export function hasHiddenChange(
  * defect by reading them, yet they can cost more than all the real code.
  */
 export function isDataTable(patch: string): boolean {
-  const added = patch
+  const changed = patch
     .split('\n')
-    .filter(line => line.startsWith('+') && line.trim().length > 1)
+    .filter(line => /^[+-]/.test(line) && line.trim().length > 1)
   // Two linear steps: a combined pattern could backtrack forever on a hostile
   // line.
-  const data = added.filter(line =>
-    /^\+[-\d.eE\s{}()[\],;]+$/.test(line.replace(/0[xX][\da-fA-F]+/g, '0'))
+  const isData = (line: string): boolean =>
+    /^[+-][-\d.eE\s{}()[\],;]+$/.test(line.replace(/0[xX][\da-fA-F]+/g, '0'))
+  const rest = changed.filter(line => !isData(line))
+  return (
+    changed.length - rest.length >= 100 &&
+    rest.length <= changed.length * 0.1 &&
+    // One line of real code is enough to need a review.
+    rest.every(line => TABLE_FRAME.some(frame => frame.test(line)))
   )
-  return data.length >= 100 && data.length >= added.length * 0.9
 }
 
 export async function collectDeepInput(request: {
@@ -96,7 +111,10 @@ export async function collectDeepInput(request: {
   const parsed = parseRepoArchive(archive)
   // git archive drops export-ignore files; disclose them instead.
   const omitted = new Set(parsed.omitted)
-  for (const path of headBlobs.keys()) {
+  if (headBlobs === null) {
+    warn('Repository too large to list; hidden files may go unmentioned')
+  }
+  for (const path of headBlobs?.keys() ?? []) {
     if (!parsed.files.has(path)) omitted.add(path)
   }
 

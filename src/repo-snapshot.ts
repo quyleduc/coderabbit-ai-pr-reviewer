@@ -112,11 +112,12 @@ export function parseRepoArchive(archive: Uint8Array): RepoSnapshot {
   return {files, omitted}
 }
 
+/** Never climbs: ".." would let a model reach other API paths. */
 export function normalizeRepoPath(raw: string): string {
   return raw
     .trim()
     .split('/')
-    .filter(part => part !== '' && part !== '.')
+    .filter(part => part !== '' && part !== '.' && part !== '..')
     .join('/')
 }
 

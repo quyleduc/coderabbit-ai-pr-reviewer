@@ -15,7 +15,7 @@ import {
   type RepoReader
 } from './deep-collect'
 import {runDeepReview} from './deep-review'
-import {listSection, plainText} from './deep-text'
+import {fitSections, listSection, plainText} from './deep-text'
 import {resolveLlmConnection} from './llm-provider'
 import {octokit} from './octokit'
 import {type Options} from './options'
@@ -63,6 +63,7 @@ function githubReader(owner: string, repo: string): RepoReader {
         tree_sha: sha,
         recursive: '1'
       })
+      if (response.data.truncated) return null
       const blobs = new Map<string, string>()
       for (const entry of response.data.tree) {
         if (entry.type === 'blob' && entry.path && entry.sha) {
@@ -102,6 +103,16 @@ export async function deepReview(
   const {owner, repo} = github_context.repo
   const headSha: string = pr.head.sha
   const baseSha: string = pr.base.sha
+  // A small window must keep room for the code, not only for the answer.
+  const maxOutputTokens = Math.min(
+    options.deepMaxOutputTokens,
+    Math.floor(options.deepContextTokens / 4)
+  )
+  const maxContextTokens = options.deepContextTokens - maxOutputTokens - 8000
+  if (maxContextTokens < 12000) {
+    setFailed('deep_context_tokens is too small for deep review; use 27000+')
+    return
+  }
 
   const connection = resolveLlmConnection(
     options.llmProvider,
@@ -133,17 +144,15 @@ export async function deepReview(
     guidelines: input.guidelines,
     language: options.language,
     passes: options.deepPasses,
-    maxContextTokens: Math.max(
-      8000,
-      options.deepContextTokens - options.deepMaxOutputTokens - 8000
-    ),
+    maxContextTokens,
+    concurrency: options.openaiConcurrencyLimit,
     createSession: (system, tools) =>
       createAgentSession({
         connection,
         model: options.openaiHeavyModel,
         system,
         tools,
-        maxOutputTokens: options.deepMaxOutputTokens,
+        maxOutputTokens,
         timeoutMs: options.openaiTimeoutMS,
         retries: options.openaiRetries,
         retryRateLimits:
@@ -189,32 +198,50 @@ export async function deepReview(
   }
 
   const complete = incomplete.length === 0
-  const status = [
-    complete
-      ? ''
-      : '> **Partial review:** some files were not fully reviewed.\n',
-    `* New findings: ${selected.length}`,
-    `* Already posted: ${result.findings.length - fresh.length}`,
-    `* Rejected on verification: ${result.rejected}`,
-    result.invalid > 0 ? `* Dropped, no source match: ${result.invalid}` : '',
-    omitted > 0 ? `* Over the limit of ${MAX_DEEP_FINDINGS}: ${omitted}` : '',
-    listSection('Minor points, not posted as comments', result.minor, 400),
-    listSection('Files reviewed', result.reviewedFiles),
-    listSection('Files not fully reviewed', incomplete),
-    listSection('Files without a text change', input.noTextChange),
-    listSection('Number tables, not reviewed', input.dataTables),
-    listSection('Files excluded by path_filters', ignored)
-  ]
-    .filter(part => part !== '')
-    .join('\n')
+  const render = (rows: number): string =>
+    [
+      complete
+        ? ''
+        : '> **Partial review:** some files were not fully reviewed.\n',
+      `* New findings: ${selected.length}`,
+      `* Already posted: ${result.findings.length - fresh.length}`,
+      `* Rejected on verification: ${result.rejected}`,
+      result.invalid > 0 ? `* Dropped, no source match: ${result.invalid}` : '',
+      omitted > 0 ? `* Over the limit of ${MAX_DEEP_FINDINGS}: ${omitted}` : '',
+      listSection(
+        'Minor points, not posted as comments',
+        result.minor,
+        400,
+        rows
+      ),
+      listSection('Files reviewed', result.reviewedFiles, undefined, rows),
+      listSection('Files not fully reviewed', incomplete, undefined, rows),
+      listSection(
+        'Files without a text change',
+        input.noTextChange,
+        undefined,
+        rows
+      ),
+      listSection(
+        'Number tables, not reviewed',
+        input.dataTables,
+        undefined,
+        rows
+      ),
+      listSection('Files excluded by path_filters', ignored, undefined, rows)
+    ]
+      .filter(part => part !== '')
+      .join('\n')
+  const status = fitSections(render)
 
   // Valid findings are published even when other files failed; only the
   // completion marker depends on full coverage.
   const published =
     selected.length === 0 ||
     (await commenter.submitReview(pr.number, headSha, status))
-  const summary = plainText(
-    result.summaries.join('\n\n').slice(0, MAX_SUMMARY_CHARS)
+  const summary = plainText(result.summaries.join('\n\n')).slice(
+    0,
+    MAX_SUMMARY_CHARS
   )
   await commenter.comment(
     [

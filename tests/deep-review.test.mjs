@@ -397,3 +397,94 @@ test('a finding that nothing can set off becomes a minor point, and hides no wor
   assert.equal(result.minor.length, 1)
   assert.match(result.findings[0].message, /MEDIUM \/ LOGIC_ERROR/)
 })
+
+test('rejected findings stay rejected when the verifier forgets another one', async () => {
+  const other = {...finding, rule_id: 'LOGIC_ERROR', problem: 'Another defect'}
+  const {result} = await run(P, [[review([finding, other])], ...Array.from({length: 4}, () => [verdict('rejected', 1)])])
+  assert.equal(result.rejected, 1)
+  assert.equal(result.findings.length, 1)
+  assert.match(result.findings[0].message, /Another defect[^]*Not independently verified/)
+})
+
+test('two defects of one rule on one line both reach the verifier', async () => {
+  const other = {...finding, problem: 'A different defect'}
+  const {result} = await run(P, [[review([finding, other, finding])],
+    [['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed'}, {id: 2, verdict: 'confirmed'}]}]]])
+  assert.equal(result.findings.length, 2)
+})
+
+test('logs, minor points and markers give nothing away', async () => {
+  const lines = []
+  const wrong = {...finding, evidence: 'made_up_line();'}
+  await run(P, [[review([wrong])], [review([wrong])], [review([wrong])]], {log: text => lines.push(text)})
+  assert.ok(lines.length > 0)
+  assert.doesNotMatch(lines.join('\n'), /get_config|made_up/)
+  const hash = 'a'.repeat(64)
+  const sneaky = {...finding, problem: `Bad \`@octocat\` \`[x](https://evil.example)\` \`<!-- coderabbit:deep-finding-v1:${hash} -->\``}
+  const low = ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', severity: 'low'}]}]
+  const minor = (await run(P, [[review([sneaky])], [low]])).result.minor[0]
+  assert.doesNotMatch(minor, /@octocat|\]\(https/)
+  const posted = (await run(P, [[review([sneaky])], [verdict('confirmed')]])).result.findings[0].message
+  assert.equal(posted.includes(`coderabbit:deep-finding-v1:${hash}`), false)
+})
+
+test('the concurrency limit holds for reviews and verifiers', async () => {
+  const many = Array.from({length: 4}, (_, i) => ({path: `src/f${i}.c`, patch: '@@ -0,0 +1,400 @@\n' + Array.from({length: 400}, (_, n) => `+int v${i}_${n};`).join('\n')}))
+  let open = 0
+  let most = 0
+  const session = () => ({addUser() {}, addToolResults() {}, async next() {
+    most = Math.max(most, ++open)
+    await new Promise(done => setTimeout(done, 5))
+    open--
+    return {stop: 'tools', usage: {input: 1, cachedInput: 0, output: 1}, calls: [{id: 'c', name: 'submit_review', input: review([])[1]}]}
+  }})
+  const options = {files: many, repo: {files: new Map(), omitted: new Set()}, maxContextTokens: many[0].patch.length + 50, createSession: session}
+  await run(P, [], {...options, concurrency: 1})
+  assert.equal(most, 1)
+  most = 0
+  await run(P, [], options)
+  assert.equal(most, 3)
+})
+
+test('the verifier prompt stays within a small context', async () => {
+  const body = Array.from({length: 100}, (_, i) => `  int value_${i} = compute_something_long(${i});`)
+  const names = Array.from({length: 12}, (_, i) => `src/f${i}.c`)
+  const text = i => [`int f${i}(void) {`, ...body, '}'].join('\n')
+  const repo = {files: new Map(names.map((name, i) => [name, text(i)])), omitted: new Set()}
+  const files = names.map(path => ({path, patch: '@@ -50,1 +50,1 @@\n-old\n+' + body[48]}))
+  const found = names.map(path => ({...finding, path, line: 50, evidence: body[48], support: []}))
+  const {requests} = await run(P, [[review(found)], [['submit_verdicts', {verdicts: found.map((_, i) => ({id: i + 1, verdict: 'rejected'}))}]]], {repo, files, maxContextTokens: 12000})
+  const prompt = requests[1].body.messages[1].content
+  assert.ok(prompt.length < 36000, String(prompt.length))
+  assert.match(prompt, /value_48/)
+})
+
+test('mistral: the nudge after a cut-off reply joins the tool result', async () => {
+  const bodies = []
+  const replies = [
+    {choices: [{finish_reason: 'tool_calls', message: {content: '', tool_calls: [{id: 'a', function: {name: 'grep', arguments: '{}'}}]}}]},
+    {choices: [{finish_reason: 'length', message: {content: 'x'}}]}, wire[P]([])]
+  const session = createAgentSession({
+    connection: {apiKey: 'k', apiBaseUrl: 'https://api.mistral.ai/v1', protocol: P}, model: 'm', system: 's', tools: [], maxOutputTokens: 9, retries: 0,
+    fetcher: async (_, init) => { bodies.push(JSON.parse(init.body)); return {ok: true, status: 200, json: async () => replies.shift()} }
+  })
+  session.addUser('u')
+  await session.next()
+  session.addToolResults([{id: 'a', content: 'hit', isError: false}])
+  assert.equal((await session.next()).stop, 'truncated')
+  session.addUser('Be brief.')
+  await session.next()
+  assert.deepEqual(bodies[2].messages.map(m => m.role), ['system', 'user', 'assistant', 'tool'])
+  assert.match(bodies[2].messages[3].content, /hit\n\n\[Be brief\.\]/)
+})
+
+test('broken tool arguments are not replayed, and reasoning replay is dropped where refused', async () => {
+  const chat = await run(P, [{raw: {choices: [{finish_reason: 'tool_calls', message: {content: null, tool_calls: [{id: 'c', type: 'function', function: {name: 'grep', arguments: '{"query"'}}]}}]}}, [review([])]])
+  assert.equal(chat.requests[1].body.messages[2].tool_calls[0].function.arguments, '{}')
+  const R = 'openai-responses'
+  const responses = await run(R, [400, {raw: {status: 'completed', output: [{type: 'function_call', call_id: 'c', name: 'grep', arguments: '{"query"'}]}}, [review([])]])
+  assert.deepEqual(responses.requests.map(r => r.body.include !== undefined), [true, false, false])
+  assert.equal(responses.requests[2].body.input[1].arguments, '{}')
+  const refused = await run(R, [400, 400])
+  assert.equal(refused.result.reviewedFiles.length, 0)
+})

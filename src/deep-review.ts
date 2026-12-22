@@ -81,6 +81,8 @@ export interface DeepReviewInput {
   language: string
   /** Context tokens one session may use, output excluded. */
   maxContextTokens: number
+  /** Most model sessions at once; three at the most. */
+  concurrency?: number
   /** 2 adds a pass that only looks at failure paths. */
   passes: 1 | 2
   // eslint-disable-next-line no-unused-vars
@@ -683,12 +685,24 @@ function verifyPrompt(
     candidates.flatMap(item => [item, ...item.support])
   )
   const patches = new Map(input.files.map(file => [file.path, file.patch]))
+  let left = input.maxContextTokens
   const code = [...cited].map(([path, lines]) => {
     const source = sourceLines(input.repo.files.get(path) ?? '')
     const patch = parsePatch(patches.get(path) ?? '')
     const rows: string[] = []
     for (const line of [...lines].sort((a, b) => a - b)) {
-      const block = enclosingBlock(source, line)
+      let block = enclosingBlock(source, line)
+      const size = source
+        .slice(block.from - 1, block.to)
+        .reduce((sum, row) => sum + clip(row).length + 8, 0)
+      // Many findings with long functions could overflow the context.
+      if (size > left) {
+        block = {
+          from: Math.max(block.from, line - 3),
+          to: Math.min(block.to, line + 3)
+        }
+      }
+      left -= size
       for (const part of shown.unseen(path, block)) {
         for (let at = part.from; at <= part.to; at++) {
           for (const old of patch.removed.get(at) ?? []) {
@@ -711,7 +725,7 @@ function verifyPrompt(
       ...origins.map(at => ({path: at.path, lines: [at.line]}))
     ],
     shown,
-    RELATED_CHARS / 2
+    Math.min(RELATED_CHARS / 2, input.maxContextTokens / 4)
   )
   return [
     `## Findings to check\n${candidates
@@ -782,6 +796,24 @@ function readUnseen(
     rows.push(`[file has ${lines.length} lines; read on from ${line}]`)
   }
   return rows.join('\n')
+}
+
+async function inParallel<T, R>(
+  items: readonly T[],
+  limit: number,
+  // eslint-disable-next-line no-unused-vars
+  work: (item: T) => Promise<R>
+): Promise<R[]> {
+  const queue = [...items.entries()]
+  const done: R[] = []
+  await Promise.all(
+    Array.from({length: limit}, async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) {
+        done[next[0]] = await work(next[1])
+      }
+    })
+  )
+  return done
 }
 
 const emptyResult = (): DeepReviewResult => ({
@@ -861,6 +893,7 @@ export async function runDeepReview(
     total.incomplete.push(`${file.path} (diff too large)`)
     return false
   })
+  const parallel = Math.min(PARALLEL_BATCHES, input.concurrency ?? Infinity)
   const batches = batchFiles(fitting, batchChars)
   for (const file of batches.slice(MAX_BATCHES).flat()) {
     total.incomplete.push(`${file.path} (PR too large)`)
@@ -924,7 +957,8 @@ export async function runDeepReview(
         overflow: raw.findings.length > MAX_FINDINGS_PER_BATCH
       }
       // Allow two corrections, then keep the valid findings and drop the rest.
-      if (problems.length > 0) log(`Not accepted: ${problems.join('; ')}`)
+      // Source lines and model text must not reach the public job log.
+      if (problems.length > 0) log(`Not accepted: ${problems.length} findings`)
       if (problems.length > 0 && corrections++ < 2) {
         return {
           ok: false,
@@ -1017,7 +1051,8 @@ export async function runDeepReview(
   ): Promise<DeepReviewResult> => {
     const result = emptyResult()
 
-    let verdicts = new Map<number, Verdict>()
+    // Kept across turns, so one forgotten finding does not void the others.
+    const verdicts = new Map<number, Verdict>()
     const seenByVerifier = new ShownCode()
     try {
       const outcome = await runAgent({
@@ -1028,14 +1063,13 @@ export async function runDeepReview(
         prompt: verifyPrompt(candidates, input, seenByVerifier),
         submitTool: SUBMIT_VERDICTS.name,
         onSubmit: raw => {
-          const parsed = new Map<number, Verdict>()
           for (const item of Array.isArray(raw.verdicts) ? raw.verdicts : []) {
             const entry = record(item)
             if (
               entry?.verdict === 'confirmed' ||
               entry?.verdict === 'rejected'
             ) {
-              parsed.set(Number(entry.id), {
+              verdicts.set(Number(entry.id), {
                 confirmed: entry.verdict === 'confirmed',
                 confidence: Number(entry.confidence ?? 100),
                 duplicateOf: Number(entry.duplicate_of ?? 0),
@@ -1048,13 +1082,13 @@ export async function runDeepReview(
           }
           const missing = candidates
             .map((_, index) => index + 1)
-            .filter(id => !parsed.has(id))
+            .filter(id => !verdicts.has(id))
           return missing.length > 0
             ? {
                 ok: false,
                 feedback: `Missing verdict for finding ${missing.join(', ')}`
               }
-            : {ok: true, value: parsed}
+            : {ok: true, value: verdicts}
         },
         runTool: toolsFor(seenByVerifier),
         limits: {
@@ -1064,8 +1098,8 @@ export async function runDeepReview(
         },
         usage: result.usage
       })
-      if (outcome.status === 'submitted') verdicts = outcome.value
-      else log(`Finding verification incomplete: ${outcome.reason}`)
+      if (outcome.status !== 'submitted')
+        log(`Finding verification incomplete: ${outcome.reason}`)
     } catch (error) {
       log(`Finding verification failed: ${(error as Error).message}`)
     }
@@ -1093,7 +1127,10 @@ export async function runDeepReview(
       }
       published.set(index + 1, judged)
       if (judged === 'low') {
-        result.minor.push(`${item.path}:${item.line}: ${item.problem}`)
+        // Lists show no code spans, so what was inert inside them must be
+        // cleaned again.
+        const problem = sanitizeFindingMessage(item.problem.replace(/`/g, ''))
+        result.minor.push(`${item.path}:${item.line}: ${problem}`)
         continue
       }
       // Models overrate code that nothing calls; that much can be checked.
@@ -1111,20 +1148,21 @@ export async function runDeepReview(
   }
 
   // Batches are independent, so large PRs need not wait for one after another.
-  const queue = [...batches.slice(0, MAX_BATCHES).entries()]
-  const done: Awaited<ReturnType<typeof reviewBatch>>[] = []
-  await Promise.all(
-    Array.from({length: PARALLEL_BATCHES}, async () => {
-      for (let next = queue.shift(); next; next = queue.shift()) {
-        done[next[0]] = await reviewBatch(next[1])
-      }
-    })
+  const done = await inParallel(
+    batches.slice(0, MAX_BATCHES),
+    parallel,
+    reviewBatch
   )
   // Sessions reach the same defect from different sides, so all findings are
-  // judged together. Same line and rule needs no model to be a repetition.
+  // judged together. Only a word-for-word repetition needs no model.
   const unique = new Map<string, Candidate>()
   for (const item of done.flatMap(part => part.candidates)) {
-    const key = JSON.stringify([item.path, item.line, item.ruleId])
+    const key = JSON.stringify([
+      item.path,
+      item.line,
+      item.ruleId,
+      squash(item.problem)
+    ])
     if (!unique.has(key)) unique.set(key, item)
   }
   const all = [...unique.values()]
@@ -1133,7 +1171,7 @@ export async function runDeepReview(
     (_, index) =>
       all.slice(index * MAX_VERIFY_FINDINGS, (index + 1) * MAX_VERIFY_FINDINGS)
   )
-  const judged = await Promise.all(groups.map(verify))
+  const judged = await inParallel(groups, parallel, verify)
   for (const part of [...done.map(item => item.result), ...judged]) {
     total.summaries.push(...part.summaries)
     total.findings.push(...part.findings)

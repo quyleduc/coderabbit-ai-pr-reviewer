@@ -43,8 +43,10 @@ const skip = /^(?:dist|vendor)\/|(?:^|\/)(?:package-lock\.json|[^/]+\.(?:lock|wa
 const reader = {
   archive: async sha => new Uint8Array(await (await get(`/tarball/${sha}`)).arrayBuffer()),
   mergeBase: async (base, head) => (await json(`/compare/${base}...${head}?per_page=1`)).merge_base_commit.sha,
-  blobs: async sha => new Map((await json(`/git/trees/${sha}?recursive=1`)).tree
-    .filter(entry => entry.type === 'blob').map(entry => [entry.path, entry.sha])),
+  blobs: async sha => {
+    const {tree, truncated} = await json(`/git/trees/${sha}?recursive=1`)
+    return truncated ? null : new Map(tree.filter(entry => entry.type === 'blob').map(entry => [entry.path, entry.sha]))
+  },
   content: async (path, sha) =>
     (await get(`/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${sha}`,
       'application/vnd.github.raw+json'))?.text() ?? null

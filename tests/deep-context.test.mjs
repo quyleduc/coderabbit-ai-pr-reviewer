@@ -142,3 +142,27 @@ test('a field is followed back to the check at the entrance', () => {
   assert.deepEqual(fieldOrigins(repo, [{path: 'view.cpp', line: 3}]).map(at => `${at.path}:${at.line}`), ['map.cpp:2', 'in.cpp:2'])
   assert.deepEqual(fieldOrigins(repo, [{path: 'gone.cpp', line: 3}]), [])
 })
+
+test('callers are found through a brace on its own line and a leading dereference', () => {
+  const repo = snapshot({
+    'a.c': 'static int parse(int x)\n{\n    return x / 0;\n}\n',
+    'b.c': 'void go(int *out, int v)\n{\n    *out = parse(v);\n}\n',
+    'c.c': 'static int lone(int x)\n{\n    return x;\n}\n/*\n * lone(1) is only a comment\n */\n'
+  })
+  assert.equal(hasCaller(repo, 'a.c', 3), true)
+  assert.equal(hasCaller(repo, 'c.c', 3), false)
+  assert.match(relatedCode(repo, [{path: 'a.c', lines: [3]}], new ShownCode(), 5000, new Set()), /\*out = parse\(v\)/)
+})
+
+test('huge one-line files do not slow the searches down', () => {
+  const long = `x(${'a.field(b '.repeat(60000)}`
+  const repo = snapshot({'big.js': long, 'a.js': 'function f(d) {\n  return d.field\n}'})
+  const shown = new ShownCode()
+  shown.add('big.js', {from: 1, to: 1})
+  const started = Date.now()
+  fieldOrigins(repo, [{path: 'a.js', line: 2}, {path: 'big.js', line: 1}])
+  ignoredFailures(repo, shown)
+  unhandledStates(repo, shown)
+  inconsistentHandling(repo, shown)
+  assert.ok(Date.now() - started < 1500)
+})

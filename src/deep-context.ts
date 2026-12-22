@@ -32,6 +32,14 @@ const family = (path: string): string =>
     ? 'js'
     : path.slice(path.lastIndexOf('.') + 1).replace('pyi', 'py')
 
+/** A leading "*" alone may be a dereference, as in `*out = parse(v);`. */
+const COMMENT = /^\s*(?:\/\/|\*(?:[\s/]|$)|\/\*|#\s)/
+
+/** Generated one-line files would make the patterns below very slow. */
+const MAX_SEARCH_CHARS = 500
+const searchableLines = (text: string): string[] =>
+  sourceLines(text).map(line => (line.length > MAX_SEARCH_CHARS ? '' : line))
+
 const indent = (line: string): number =>
   line.length - line.replace(/^[ \t]+/, '').length
 
@@ -91,6 +99,13 @@ function headersAround(lines: readonly string[], at: number): number[] {
     if (isFiller(line) || indent(line) >= depth) continue
     if (/^\s*[})\]]/.test(line) && !/[{(:]\s*$/.test(line)) continue
     depth = indent(line)
+    if (/^\s*\{\s*$/.test(line)) {
+      // The signature is above a brace on its own line, maybe split in two.
+      let head = i - 1
+      while (head > 1 && indent(lines[head - 1]) > depth) head--
+      const above = lines[head - 1] ?? ''
+      if (above.trim() && !/[;{}:]\s*$/.test(above)) i = head
+    }
     headers.push(i)
   }
   return headers
@@ -316,7 +331,7 @@ function locate(
     }
     if (!present) continue
     for (const [index, line] of sourceLines(text).entries()) {
-      if (line.length > 500 || /^\s*(?:\/\/|\*|\/\*|#\s)/.test(line)) continue
+      if (line.length > MAX_SEARCH_CHARS || COMMENT.test(line)) continue
       const seen = new Set<string>()
       for (const match of line.matchAll(/[A-Za-z_]\w*/g)) {
         const name = match[0]
@@ -339,6 +354,7 @@ function locate(
 
 /** Name introduced by a header line, if it looks like one. */
 function definedName(line: string, language: string): string | undefined {
+  if (line.length > MAX_SEARCH_CHARS) return undefined
   for (const match of line.matchAll(/[A-Za-z_]\w{2,}/g)) {
     if (
       !KEYWORDS.has(match[0]) &&
@@ -353,7 +369,7 @@ function definedName(line: string, language: string): string | undefined {
 function usedNames(line: string): string[] {
   const names: string[] = []
   const code = line.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""')
-  if (/^\s*(?:\/\/|\*|\/\*|#\s)/.test(code)) return names
+  if (line.length > MAX_SEARCH_CHARS || COMMENT.test(code)) return names
   for (const match of code.matchAll(/([A-Za-z_]\w{2,})(\s*\()?/g)) {
     const [, name, call] = match
     if (KEYWORDS.has(name)) continue
@@ -596,7 +612,11 @@ const HARMLESS = new Set(
 
 function calledNames(line: string): string[] {
   const code = line.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""')
-  if (/^\s*(?:\/\/|#|\*|(?:async\s+)?def\s|function\s|class\s)/.test(code)) {
+  if (
+    /^\s*(?:\/\/|#|\*(?:[\s/]|$)|(?:async\s+)?def\s|function\s|class\s)/.test(
+      code
+    )
+  ) {
     return []
   }
   return [...code.matchAll(/([A-Za-z_]\w*)\s*\(/g)]
@@ -673,7 +693,7 @@ export function inconsistentHandling(
   const found: string[] = []
   for (const [path, content] of repo.files) {
     if (!isRuntimeCode(path) || !shown.hasFile(path)) continue
-    const lines = sourceLines(content)
+    const lines = searchableLines(content)
     const functions = errorHandling(path, lines)
     const local = new Map(functions.map(item => [item.name, item]))
     const guarded = new Map<string, number>()
@@ -728,7 +748,7 @@ const BOOLEAN_FUNCTION = [
 
 /** Whether some call of `name` on this line is a statement of its own. */
 function dropsResult(line: string, name: string): boolean {
-  if (/^\s*(?:\/\/|#|\*)/.test(line)) return false
+  if (/^\s*(?:\/\/|#|\*(?:[\s/]|$))/.test(line)) return false
   for (const match of line.matchAll(new RegExp(`\\b${name}\\s*\\(`, 'g'))) {
     const at = match.index ?? 0
     const before = line.slice(0, at).replace(/(?:[\w\])]+(?:\.|->|::))+$/, '')
@@ -758,7 +778,7 @@ export function ignoredFailures(
   const failing = new Map<string, string | null>()
   for (const [path, content] of repo.files) {
     if (!isRuntimeCode(path)) continue
-    const lines = sourceLines(content)
+    const lines = searchableLines(content)
     for (const [index, line] of lines.entries()) {
       const name = BOOLEAN_FUNCTION.map(rule => rule.exec(line)?.[1]).find(
         Boolean
@@ -785,7 +805,7 @@ export function ignoredFailures(
     const calls: string[] = []
     for (const [path, content] of repo.files) {
       if (!isRuntimeCode(path) || !shown.hasFile(path)) continue
-      for (const [index, line] of sourceLines(content).entries()) {
+      for (const [index, line] of searchableLines(content).entries()) {
         if (shown.has(path, index + 1) && dropsResult(line, name)) {
           calls.push(`  ${path}:${index + 1}: ${clip(line.trim())}`)
         }
@@ -808,7 +828,7 @@ function failureStates(repo: RepoSnapshot): Map<string, string[]> {
   const states = new Map<string, string[]>()
   for (const [path, content] of repo.files) {
     if (!isRuntimeCode(path)) continue
-    const lines = sourceLines(content)
+    const lines = searchableLines(content)
     for (const [index, line] of lines.entries()) {
       const name =
         /^\s*(?:(?:export|public|typedef|const)\s+)*(?:enum\s+(?:class\s+|struct\s+)?(\w+)|class\s+(\w+)\s*\(.*\bEnum\b)/.exec(
@@ -860,10 +880,10 @@ export function unhandledStates(
     for (const [path, content] of repo.files) {
       if (!isRuntimeCode(path) || !shown.hasFile(path)) continue
       if (!content.includes(type)) continue
-      const lines = sourceLines(content)
+      const lines = searchableLines(content)
       for (const [index, line] of lines.entries()) {
         if (!shown.has(path, index + 1)) continue
-        if (/^\s*(?:\/\/|#|\*)/.test(line)) continue
+        if (/^\s*(?:\/\/|#|\*(?:[\s/]|$))/.test(line)) continue
         const subjects = [...line.matchAll(test)]
           .filter(match => !FAILURE_STATE.test(match[2]))
           .map(match => match[1])
@@ -913,7 +933,7 @@ export function fieldOrigins(
   const near: string[] = []
   const around: string[] = []
   for (const at of cited) {
-    const lines = sourceLines(repo.files.get(at.path) ?? '')
+    const lines = searchableLines(repo.files.get(at.path) ?? '')
     if (at.line < 1 || at.line > lines.length) continue
     const block = enclosingBlock(lines, at.line)
     near.push(...fieldsOf(lines[at.line - 1]))
@@ -933,7 +953,7 @@ export function fieldOrigins(
       let count = 0
       for (const [path, content] of repo.files) {
         if (!isRuntimeCode(path) || !content.includes(name)) continue
-        for (const [index, line] of sourceLines(content).entries()) {
+        for (const [index, line] of searchableLines(content).entries()) {
           if (count >= 3 || found.length >= limit) break
           const key = `${path}:${index + 1}`
           if (skip.has(key) || !write.test(line)) continue

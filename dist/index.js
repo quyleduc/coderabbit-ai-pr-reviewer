@@ -79987,7 +79987,7 @@ function sanitizeFindingMessage(raw) {
     }
     const sanitized = out + sanitizeProseSegment(text.slice(proseStart));
     // Neutralize spoofed dedup markers even inside backticks/fences.
-    return sanitized.replace(/coderabbit:published-/gi, 'coderabbit\u200b:published-');
+    return sanitized.replace(/coderabbit:(?=[a-z])/gi, 'coderabbit\u200b:');
 }
 /**
  * Strict model-to-publisher contract:
@@ -80448,7 +80448,13 @@ function openAiSession(options) {
     let cacheKey;
     return {
         addUser(text) {
-            messages.push({ role: 'user', content: text });
+            const last = messages[messages.length - 1];
+            // Mistral documents no user turn directly after tool results.
+            if (isMistral && last.role === 'tool') {
+                last.content = `${last.content}\n\n[${text}]`;
+            }
+            else
+                messages.push({ role: 'user', content: text });
         },
         addToolResults(results, note) {
             for (const [index, result] of results.entries()) {
@@ -80537,9 +80543,19 @@ function openAiSession(options) {
                         toolNames.set(call.id, call.name);
                 }
                 const echo = { role: 'assistant', content: message.content ?? '' };
-                // eslint-disable-next-line camelcase
-                if (rawCalls.length > 0)
-                    echo.tool_calls = rawCalls;
+                if (rawCalls.length > 0) {
+                    // Some servers parse replayed arguments and refuse broken JSON.
+                    // eslint-disable-next-line camelcase
+                    echo.tool_calls = rawCalls.map((rawCall, index) => turn.calls[index]?.input === null
+                        ? {
+                            ...record(rawCall),
+                            function: {
+                                ...record(record(rawCall)?.function),
+                                arguments: '{}'
+                            }
+                        }
+                        : rawCall);
+                }
                 // Reasoning models behind compatible APIs may need these replayed.
                 for (const key of ['reasoning_content', 'reasoning_details']) {
                     if (message[key] !== undefined && message[key] !== null) {
@@ -80555,6 +80571,7 @@ function openAiSession(options) {
 }
 function responsesSession(options) {
     const items = [];
+    let replayReasoning = true;
     const url = (0,llm_adapters/* endpoint */.sR)((0,llm_adapters/* baseUrl */.pc)(options.connection.apiBaseUrl), 'responses');
     return {
         addUser(text) {
@@ -80595,9 +80612,9 @@ function responsesSession(options) {
                 input: items,
                 // Stateless, so reasoning has to travel with the history.
                 store: false,
-                include: ['reasoning.encrypted_content']
+                ...(replayReasoning ? { include: ['reasoning.encrypted_content'] } : {})
             };
-            return (0,llm_adapters/* postJson */.B2)(url, headers, JSON.stringify(body), options, raw => {
+            const read = (raw) => {
                 const root = record(raw);
                 if (!root || !Array.isArray(root.output)) {
                     throw new Error('Responses API returned no output');
@@ -80631,10 +80648,29 @@ function responsesSession(options) {
                     if (turn.calls.length > 0)
                         turn.stop = 'tools';
                 }
-                if (turn.stop !== 'truncated')
-                    items.push(...root.output);
+                if (turn.stop !== 'truncated') {
+                    const broken = new Set(turn.calls.filter(call => call.input === null).map(call => call.id));
+                    items.push(...root.output.map(output => {
+                        const item = record(output);
+                        return item?.type === 'function_call' &&
+                            broken.has(String(item.call_id))
+                            ? { ...item, arguments: '{}' }
+                            : output;
+                    }));
+                }
                 return turn;
-            });
+            };
+            try {
+                return await (0,llm_adapters/* postJson */.B2)(url, headers, JSON.stringify(body), options, read);
+            }
+            catch (error) {
+                // Models without reasoning refuse the option; only the first turn asks.
+                const refused = error.message === 'LLM HTTP 400';
+                if (!refused || !replayReasoning || items.length > 1)
+                    throw error;
+                replayReasoning = false;
+                return this.next();
+            }
         }
     };
 }
@@ -80882,11 +80918,12 @@ function parseRepoArchive(archive) {
         throw new Error('Repository archive has no text files');
     return { files, omitted };
 }
+/** Never climbs: ".." would let a model reach other API paths. */
 function normalizeRepoPath(raw) {
     return raw
         .trim()
         .split('/')
-        .filter(part => part !== '' && part !== '.')
+        .filter(part => part !== '' && part !== '.' && part !== '..')
         .join('/');
 }
 function sourceLines(text) {
@@ -81014,6 +81051,14 @@ function grep(repo, query, rawPrefix = '', wholeWord = false) {
 const MAX_GUIDELINE_CHARS = 12000;
 const GUIDELINE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md'];
 const EMPTY_BLOB = 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391';
+/** What may surround a table: comments, includes, namespaces, declarations. */
+const TABLE_FRAME = [
+    /^[+-]\s*\/\/.*[^\\]$/,
+    /^[+-]\s*#\s*(?:pragma|include)\b.*$/,
+    /^[+-]\s*namespace(?:\s+\w+)?\s*\{$/,
+    /^[+-]\s*\}[\s;]*\/\/.*[^\\]$/,
+    /^[+-][\w\s:*[\]]+=\s*[{[][\w\s,.{}&-]*;?$/
+];
 const BINARY_FILE = /\.(?:png|jpe?g|gif|bmp|ico|webp|tiff?|pdf|zip|gz|tgz|xz|bz2|7z|rar|jar|wasm|bin|hex|elf|exe|dll|so|dylib|a|o|lib|obj|class|pyc|ttf|otf|woff2?|eot|mp[34]|wav|ogg|flac|avi|mov|webm|docx?|xlsx?|pptx?|db|sqlite)$/i;
 /**
  * GitHub reports +0/-0 without a patch for renames, mode changes, empty files
@@ -81024,7 +81069,10 @@ function hasHiddenChange(file, baseBlobs) {
         return true;
     if (file.status === 'removed' || file.sha === EMPTY_BLOB)
         return false;
-    const before = baseBlobs.get(file.previous_filename ?? file.filename);
+    // Without the list, take GitHub's word that a rename changed nothing.
+    if (baseBlobs === null && file.status === 'renamed')
+        return false;
+    const before = baseBlobs?.get(file.previous_filename ?? file.filename);
     if (before !== undefined && before === file.sha)
         return false;
     return !BINARY_FILE.test(file.filename);
@@ -81034,13 +81082,17 @@ function hasHiddenChange(file, baseBlobs) {
  * defect by reading them, yet they can cost more than all the real code.
  */
 function isDataTable(patch) {
-    const added = patch
+    const changed = patch
         .split('\n')
-        .filter(line => line.startsWith('+') && line.trim().length > 1);
+        .filter(line => /^[+-]/.test(line) && line.trim().length > 1);
     // Two linear steps: a combined pattern could backtrack forever on a hostile
     // line.
-    const data = added.filter(line => /^\+[-\d.eE\s{}()[\],;]+$/.test(line.replace(/0[xX][\da-fA-F]+/g, '0')));
-    return data.length >= 100 && data.length >= added.length * 0.9;
+    const isData = (line) => /^[+-][-\d.eE\s{}()[\],;]+$/.test(line.replace(/0[xX][\da-fA-F]+/g, '0'));
+    const rest = changed.filter(line => !isData(line));
+    return (changed.length - rest.length >= 100 &&
+        rest.length <= changed.length * 0.1 &&
+        // One line of real code is enough to need a review.
+        rest.every(line => TABLE_FRAME.some(frame => frame.test(line))));
 }
 async function collectDeepInput(request) {
     const { reader, baseSha, headSha, maxFiles, warn } = request;
@@ -81054,7 +81106,10 @@ async function collectDeepInput(request) {
     const parsed = parseRepoArchive(archive);
     // git archive drops export-ignore files; disclose them instead.
     const omitted = new Set(parsed.omitted);
-    for (const path of headBlobs.keys()) {
+    if (headBlobs === null) {
+        warn('Repository too large to list; hidden files may go unmentioned');
+    }
+    for (const path of headBlobs?.keys() ?? []) {
         if (!parsed.files.has(path))
             omitted.add(path);
     }
@@ -81235,6 +81290,11 @@ const family = (path) => C_LIKE.test(path)
     : JS_LIKE.test(path)
         ? 'js'
         : path.slice(path.lastIndexOf('.') + 1).replace('pyi', 'py');
+/** A leading "*" alone may be a dereference, as in `*out = parse(v);`. */
+const COMMENT = /^\s*(?:\/\/|\*(?:[\s/]|$)|\/\*|#\s)/;
+/** Generated one-line files would make the patterns below very slow. */
+const MAX_SEARCH_CHARS = 500;
+const searchableLines = (text) => sourceLines(text).map(line => (line.length > MAX_SEARCH_CHARS ? '' : line));
 const indent = (line) => line.length - line.replace(/^[ \t]+/, '').length;
 /** Lines that sit at the margin without starting or ending a block. */
 const isFiller = (line) => !line.trim() ||
@@ -81284,6 +81344,15 @@ function headersAround(lines, at) {
         if (/^\s*[})\]]/.test(line) && !/[{(:]\s*$/.test(line))
             continue;
         depth = indent(line);
+        if (/^\s*\{\s*$/.test(line)) {
+            // The signature is above a brace on its own line, maybe split in two.
+            let head = i - 1;
+            while (head > 1 && indent(lines[head - 1]) > depth)
+                head--;
+            const above = lines[head - 1] ?? '';
+            if (above.trim() && !/[;{}:]\s*$/.test(above))
+                i = head;
+        }
         headers.push(i);
     }
     return headers;
@@ -81477,7 +81546,7 @@ function locate(repo, names, families) {
         if (!present)
             continue;
         for (const [index, line] of sourceLines(text).entries()) {
-            if (line.length > 500 || /^\s*(?:\/\/|\*|\/\*|#\s)/.test(line))
+            if (line.length > MAX_SEARCH_CHARS || COMMENT.test(line))
                 continue;
             const seen = new Set();
             for (const match of line.matchAll(/[A-Za-z_]\w*/g)) {
@@ -81501,6 +81570,8 @@ function locate(repo, names, families) {
 }
 /** Name introduced by a header line, if it looks like one. */
 function definedName(line, language) {
+    if (line.length > MAX_SEARCH_CHARS)
+        return undefined;
     for (const match of line.matchAll(/[A-Za-z_]\w{2,}/g)) {
         if (!KEYWORDS.has(match[0]) &&
             classify(line, match[0], language) === 'definition') {
@@ -81512,7 +81583,7 @@ function definedName(line, language) {
 function usedNames(line) {
     const names = [];
     const code = line.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
-    if (/^\s*(?:\/\/|\*|\/\*|#\s)/.test(code))
+    if (line.length > MAX_SEARCH_CHARS || COMMENT.test(code))
         return names;
     for (const match of code.matchAll(/([A-Za-z_]\w{2,})(\s*\()?/g)) {
         const [, name, call] = match;
@@ -81713,7 +81784,7 @@ function hasCaller(repo, path, at) {
 const HARMLESS = new Set('get set has add append push pop join split strip format log debug info warning error isinstance getattr hasattr min max abs round sorted range enumerate zip map filter keys values items update extend copy replace lower upper startswith endswith String Number Boolean Array Object now time'.split(' '));
 function calledNames(line) {
     const code = line.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
-    if (/^\s*(?:\/\/|#|\*|(?:async\s+)?def\s|function\s|class\s)/.test(code)) {
+    if (/^\s*(?:\/\/|#|\*(?:[\s/]|$)|(?:async\s+)?def\s|function\s|class\s)/.test(code)) {
         return [];
     }
     return [...code.matchAll(/([A-Za-z_]\w*)\s*\(/g)]
@@ -81783,7 +81854,7 @@ function inconsistentHandling(repo, shown, limit = 10) {
     for (const [path, content] of repo.files) {
         if (!isRuntimeCode(path) || !shown.hasFile(path))
             continue;
-        const lines = sourceLines(content);
+        const lines = searchableLines(content);
         const functions = errorHandling(path, lines);
         const local = new Map(functions.map(item => [item.name, item]));
         const guarded = new Map();
@@ -81839,7 +81910,7 @@ const BOOLEAN_FUNCTION = [
 ];
 /** Whether some call of `name` on this line is a statement of its own. */
 function dropsResult(line, name) {
-    if (/^\s*(?:\/\/|#|\*)/.test(line))
+    if (/^\s*(?:\/\/|#|\*(?:[\s/]|$))/.test(line))
         return false;
     for (const match of line.matchAll(new RegExp(`\\b${name}\\s*\\(`, 'g'))) {
         const at = match.index ?? 0;
@@ -81869,7 +81940,7 @@ function ignoredFailures(repo, shown, limit = 6) {
     for (const [path, content] of repo.files) {
         if (!isRuntimeCode(path))
             continue;
-        const lines = sourceLines(content);
+        const lines = searchableLines(content);
         for (const [index, line] of lines.entries()) {
             const name = BOOLEAN_FUNCTION.map(rule => rule.exec(line)?.[1]).find(Boolean);
             if (!name)
@@ -81892,7 +81963,7 @@ function ignoredFailures(repo, shown, limit = 6) {
         for (const [path, content] of repo.files) {
             if (!isRuntimeCode(path) || !shown.hasFile(path))
                 continue;
-            for (const [index, line] of sourceLines(content).entries()) {
+            for (const [index, line] of searchableLines(content).entries()) {
                 if (shown.has(path, index + 1) && dropsResult(line, name)) {
                     calls.push(`  ${path}:${index + 1}: ${clip(line.trim())}`);
                 }
@@ -81913,7 +81984,7 @@ function failureStates(repo) {
     for (const [path, content] of repo.files) {
         if (!isRuntimeCode(path))
             continue;
-        const lines = sourceLines(content);
+        const lines = searchableLines(content);
         for (const [index, line] of lines.entries()) {
             const name = /^\s*(?:(?:export|public|typedef|const)\s+)*(?:enum\s+(?:class\s+|struct\s+)?(\w+)|class\s+(\w+)\s*\(.*\bEnum\b)/.exec(line);
             const type = name?.[1] ?? name?.[2];
@@ -81956,11 +82027,11 @@ function unhandledStates(repo, shown, limit = 8) {
                 continue;
             if (!content.includes(type))
                 continue;
-            const lines = sourceLines(content);
+            const lines = searchableLines(content);
             for (const [index, line] of lines.entries()) {
                 if (!shown.has(path, index + 1))
                     continue;
-                if (/^\s*(?:\/\/|#|\*)/.test(line))
+                if (/^\s*(?:\/\/|#|\*(?:[\s/]|$))/.test(line))
                     continue;
                 const subjects = [...line.matchAll(test)]
                     .filter(match => !FAILURE_STATE.test(match[2]))
@@ -81999,7 +82070,7 @@ function fieldOrigins(repo, cited, limit = 12) {
     const near = [];
     const around = [];
     for (const at of cited) {
-        const lines = sourceLines(repo.files.get(at.path) ?? '');
+        const lines = searchableLines(repo.files.get(at.path) ?? '');
         if (at.line < 1 || at.line > lines.length)
             continue;
         const block = enclosingBlock(lines, at.line);
@@ -82019,7 +82090,7 @@ function fieldOrigins(repo, cited, limit = 12) {
             for (const [path, content] of repo.files) {
                 if (!isRuntimeCode(path) || !content.includes(name))
                     continue;
-                for (const [index, line] of sourceLines(content).entries()) {
+                for (const [index, line] of searchableLines(content).entries()) {
                     if (count >= 3 || found.length >= limit)
                         break;
                     const key = `${path}:${index + 1}`;
@@ -82487,12 +82558,24 @@ function verifyPrompt(candidates, input, shown) {
     }
     const origins = fieldOrigins(input.repo, candidates.flatMap(item => [item, ...item.support]));
     const patches = new Map(input.files.map(file => [file.path, file.patch]));
+    let left = input.maxContextTokens;
     const code = [...cited].map(([path, lines]) => {
         const source = sourceLines(input.repo.files.get(path) ?? '');
         const patch = parsePatch(patches.get(path) ?? '');
         const rows = [];
         for (const line of [...lines].sort((a, b) => a - b)) {
-            const block = enclosingBlock(source, line);
+            let block = enclosingBlock(source, line);
+            const size = source
+                .slice(block.from - 1, block.to)
+                .reduce((sum, row) => sum + clip(row).length + 8, 0);
+            // Many findings with long functions could overflow the context.
+            if (size > left) {
+                block = {
+                    from: Math.max(block.from, line - 3),
+                    to: Math.min(block.to, line + 3)
+                };
+            }
+            left -= size;
             for (const part of shown.unseen(path, block)) {
                 for (let at = part.from; at <= part.to; at++) {
                     for (const old of patch.removed.get(at) ?? []) {
@@ -82509,7 +82592,7 @@ function verifyPrompt(candidates, input, shown) {
     const related = relatedCode(input.repo, [
         ...[...cited].map(([path, lines]) => ({ path, lines: [...lines] })),
         ...origins.map(at => ({ path: at.path, lines: [at.line] }))
-    ], shown, RELATED_CHARS / 2);
+    ], shown, Math.min(RELATED_CHARS / 2, input.maxContextTokens / 4));
     return [
         `## Findings to check\n${candidates
             .map((item, index) => [
@@ -82566,6 +82649,18 @@ function readUnseen(path, content, from, to, shown) {
         rows.push(`[file has ${lines.length} lines; read on from ${line}]`);
     }
     return rows.join('\n');
+}
+async function inParallel(items, limit, 
+// eslint-disable-next-line no-unused-vars
+work) {
+    const queue = [...items.entries()];
+    const done = [];
+    await Promise.all(Array.from({ length: limit }, async () => {
+        for (let next = queue.shift(); next; next = queue.shift()) {
+            done[next[0]] = await work(next[1]);
+        }
+    }));
+    return done;
 }
 const emptyResult = () => ({
     summaries: [],
@@ -82630,6 +82725,7 @@ async function runDeepReview(input) {
         total.incomplete.push(`${file.path} (diff too large)`);
         return false;
     });
+    const parallel = Math.min(PARALLEL_BATCHES, input.concurrency ?? Infinity);
     const batches = batchFiles(fitting, batchChars);
     for (const file of batches.slice(MAX_BATCHES).flat()) {
         total.incomplete.push(`${file.path} (PR too large)`);
@@ -82685,8 +82781,9 @@ async function runDeepReview(input) {
                 overflow: raw.findings.length > MAX_FINDINGS_PER_BATCH
             };
             // Allow two corrections, then keep the valid findings and drop the rest.
+            // Source lines and model text must not reach the public job log.
             if (problems.length > 0)
-                log(`Not accepted: ${problems.join('; ')}`);
+                log(`Not accepted: ${problems.length} findings`);
             if (problems.length > 0 && corrections++ < 2) {
                 return {
                     ok: false,
@@ -82769,7 +82866,8 @@ async function runDeepReview(input) {
     };
     const verify = async (candidates) => {
         const result = emptyResult();
-        let verdicts = new Map();
+        // Kept across turns, so one forgotten finding does not void the others.
+        const verdicts = new Map();
         const seenByVerifier = new ShownCode();
         try {
             const outcome = await runAgent({
@@ -82780,12 +82878,11 @@ async function runDeepReview(input) {
                 prompt: verifyPrompt(candidates, input, seenByVerifier),
                 submitTool: SUBMIT_VERDICTS.name,
                 onSubmit: raw => {
-                    const parsed = new Map();
                     for (const item of Array.isArray(raw.verdicts) ? raw.verdicts : []) {
                         const entry = deep_review_record(item);
                         if (entry?.verdict === 'confirmed' ||
                             entry?.verdict === 'rejected') {
-                            parsed.set(Number(entry.id), {
+                            verdicts.set(Number(entry.id), {
                                 confirmed: entry.verdict === 'confirmed',
                                 confidence: Number(entry.confidence ?? 100),
                                 duplicateOf: Number(entry.duplicate_of ?? 0),
@@ -82796,13 +82893,13 @@ async function runDeepReview(input) {
                     }
                     const missing = candidates
                         .map((_, index) => index + 1)
-                        .filter(id => !parsed.has(id));
+                        .filter(id => !verdicts.has(id));
                     return missing.length > 0
                         ? {
                             ok: false,
                             feedback: `Missing verdict for finding ${missing.join(', ')}`
                         }
-                        : { ok: true, value: parsed };
+                        : { ok: true, value: verdicts };
                 },
                 runTool: toolsFor(seenByVerifier),
                 limits: {
@@ -82812,9 +82909,7 @@ async function runDeepReview(input) {
                 },
                 usage: result.usage
             });
-            if (outcome.status === 'submitted')
-                verdicts = outcome.value;
-            else
+            if (outcome.status !== 'submitted')
                 log(`Finding verification incomplete: ${outcome.reason}`);
         }
         catch (error) {
@@ -82840,7 +82935,10 @@ async function runDeepReview(input) {
             }
             published.set(index + 1, judged);
             if (judged === 'low') {
-                result.minor.push(`${item.path}:${item.line}: ${item.problem}`);
+                // Lists show no code spans, so what was inert inside them must be
+                // cleaned again.
+                const problem = (0,review_protocol/* sanitizeFindingMessage */.AY)(item.problem.replace(/`/g, ''));
+                result.minor.push(`${item.path}:${item.line}: ${problem}`);
                 continue;
             }
             // Models overrate code that nothing calls; that much can be checked.
@@ -82850,24 +82948,23 @@ async function runDeepReview(input) {
         return result;
     };
     // Batches are independent, so large PRs need not wait for one after another.
-    const queue = [...batches.slice(0, MAX_BATCHES).entries()];
-    const done = [];
-    await Promise.all(Array.from({ length: PARALLEL_BATCHES }, async () => {
-        for (let next = queue.shift(); next; next = queue.shift()) {
-            done[next[0]] = await reviewBatch(next[1]);
-        }
-    }));
+    const done = await inParallel(batches.slice(0, MAX_BATCHES), parallel, reviewBatch);
     // Sessions reach the same defect from different sides, so all findings are
-    // judged together. Same line and rule needs no model to be a repetition.
+    // judged together. Only a word-for-word repetition needs no model.
     const unique = new Map();
     for (const item of done.flatMap(part => part.candidates)) {
-        const key = JSON.stringify([item.path, item.line, item.ruleId]);
+        const key = JSON.stringify([
+            item.path,
+            item.line,
+            item.ruleId,
+            squash(item.problem)
+        ]);
         if (!unique.has(key))
             unique.set(key, item);
     }
     const all = [...unique.values()];
     const groups = Array.from({ length: Math.ceil(all.length / MAX_VERIFY_FINDINGS) }, (_, index) => all.slice(index * MAX_VERIFY_FINDINGS, (index + 1) * MAX_VERIFY_FINDINGS));
-    const judged = await Promise.all(groups.map(verify));
+    const judged = await inParallel(groups, parallel, verify);
     for (const part of [...done.map(item => item.result), ...judged]) {
         total.summaries.push(...part.summaries);
         total.findings.push(...part.findings);
@@ -82895,15 +82992,27 @@ function plainText(value) {
     return value.replace(/</g, '&lt;').replace(/-->/g, '--&gt;');
 }
 /** Bounded so that huge PRs stay under GitHub's comment size limit. */
-function listSection(title, rows, maxChars = MAX_ROW_CHARS) {
+function listSection(title, rows, maxChars = MAX_ROW_CHARS, maxRows = MAX_ROWS) {
     if (rows.length === 0)
         return '';
     const shown = rows
-        .slice(0, MAX_ROWS)
-        .map(row => plainText(row.replace(/[\r\n`]/g, ' ').slice(0, maxChars)));
-    if (rows.length > MAX_ROWS)
-        shown.push(`and ${rows.length - MAX_ROWS} more`);
+        .slice(0, maxRows)
+        .map(row => plainText(row.replace(/[\r\n`]/g, ' ')).slice(0, maxChars));
+    if (rows.length > maxRows)
+        shown.push(`and ${rows.length - maxRows} more`);
     return `\n<details>\n<summary>${title} (${rows.length})</summary>\n\n* ${shown.join('\n* ')}\n\n</details>`;
+}
+/** Shows fewer rows per list until the whole text fits in one comment. */
+function fitSections(
+// eslint-disable-next-line no-unused-vars
+render, maxChars = 40000) {
+    let text = '';
+    for (const maxRows of [MAX_ROWS, 25, 10, 3]) {
+        text = render(maxRows);
+        if (text.length <= maxChars)
+            break;
+    }
+    return text;
 }
 
 // EXTERNAL MODULE: ./lib/llm-provider.js
@@ -82955,6 +83064,8 @@ function githubReader(owner, repo) {
                 tree_sha: sha,
                 recursive: '1'
             });
+            if (response.data.truncated)
+                return null;
             const blobs = new Map();
             for (const entry of response.data.tree) {
                 if (entry.type === 'blob' && entry.path && entry.sha) {
@@ -82992,6 +83103,13 @@ async function deepReview(commenter, options, job) {
     const { owner, repo } = github/* context */._.repo;
     const headSha = pr.head.sha;
     const baseSha = pr.base.sha;
+    // A small window must keep room for the code, not only for the answer.
+    const maxOutputTokens = Math.min(options.deepMaxOutputTokens, Math.floor(options.deepContextTokens / 4));
+    const maxContextTokens = options.deepContextTokens - maxOutputTokens - 8000;
+    if (maxContextTokens < 12000) {
+        (0,core.setFailed)('deep_context_tokens is too small for deep review; use 27000+');
+        return;
+    }
     const connection = (0,llm_provider/* resolveLlmConnection */.C)(options.llmProvider, process.env, options.apiBaseUrl, options.llmProtocol);
     const input = await collectDeepInput({
         reader: githubReader(owner, repo),
@@ -83017,13 +83135,14 @@ async function deepReview(commenter, options, job) {
         guidelines: input.guidelines,
         language: options.language,
         passes: options.deepPasses,
-        maxContextTokens: Math.max(8000, options.deepContextTokens - options.deepMaxOutputTokens - 8000),
+        maxContextTokens,
+        concurrency: options.openaiConcurrencyLimit,
         createSession: (system, tools) => createAgentSession({
             connection,
             model: options.openaiHeavyModel,
             system,
             tools,
-            maxOutputTokens: options.deepMaxOutputTokens,
+            maxOutputTokens,
             timeoutMs: options.openaiTimeoutMS,
             retries: options.openaiRetries,
             retryRateLimits: options.llmProvider !== 'freemodel' &&
@@ -83051,7 +83170,7 @@ async function deepReview(commenter, options, job) {
         await commenter.bufferReviewComment(finding.path, finding.startLine, finding.endLine, finding.message, finding.evidence);
     }
     const complete = incomplete.length === 0;
-    const status = [
+    const render = (rows) => [
         complete
             ? ''
             : '> **Partial review:** some files were not fully reviewed.\n',
@@ -83060,20 +83179,21 @@ async function deepReview(commenter, options, job) {
         `* Rejected on verification: ${result.rejected}`,
         result.invalid > 0 ? `* Dropped, no source match: ${result.invalid}` : '',
         omitted > 0 ? `* Over the limit of ${MAX_DEEP_FINDINGS}: ${omitted}` : '',
-        listSection('Minor points, not posted as comments', result.minor, 400),
-        listSection('Files reviewed', result.reviewedFiles),
-        listSection('Files not fully reviewed', incomplete),
-        listSection('Files without a text change', input.noTextChange),
-        listSection('Number tables, not reviewed', input.dataTables),
-        listSection('Files excluded by path_filters', ignored)
+        listSection('Minor points, not posted as comments', result.minor, 400, rows),
+        listSection('Files reviewed', result.reviewedFiles, undefined, rows),
+        listSection('Files not fully reviewed', incomplete, undefined, rows),
+        listSection('Files without a text change', input.noTextChange, undefined, rows),
+        listSection('Number tables, not reviewed', input.dataTables, undefined, rows),
+        listSection('Files excluded by path_filters', ignored, undefined, rows)
     ]
         .filter(part => part !== '')
         .join('\n');
+    const status = fitSections(render);
     // Valid findings are published even when other files failed; only the
     // completion marker depends on full coverage.
     const published = selected.length === 0 ||
         (await commenter.submitReview(pr.number, headSha, status));
-    const summary = plainText(result.summaries.join('\n\n').slice(0, MAX_SUMMARY_CHARS));
+    const summary = plainText(result.summaries.join('\n\n')).slice(0, MAX_SUMMARY_CHARS);
     await commenter.comment([
         '## Deep review',
         summary,

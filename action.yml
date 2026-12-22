@@ -158,8 +158,8 @@ inputs:
   deep_context_tokens:
     required: false
     description:
-      'Context window of the heavy model in deep mode. The agent stops reading
-      and submits before it is full.'
+      'Context window of the heavy model in deep mode, at least 27000. The agent
+      stops reading and submits before it is full.'
     default: '128000'
   deep_passes:
     required: false
