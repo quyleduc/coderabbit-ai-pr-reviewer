@@ -25,22 +25,19 @@ test('checkout never persists credentials for synthetic PR review', () => {
   assert.match(workflow, /read-only-review-smoke\.mjs/)
 })
 
-test('GitHub remote access in smoke CLI is limited to authenticated GET fetch', () => {
-  assert.match(script, /const response = await fetch\(endpoint/)
-  assert.doesNotMatch(script, /method:\s*['"](?:POST|PATCH|PUT|DELETE)['"]/)
-  assert.doesNotMatch(script, /octokit\.pulls\.(?:createReview|submitReview|update)/)
+test('the smoke script has no network access and reports no mutation', () => {
+  assert.doesNotMatch(script, /\bfetch\(|https?:\/\/|octokit/)
   assert.match(script, /realGitHubMutations:\s*0/)
 })
 
-
 test('untrusted PR-head smoke code never receives a GitHub token', () => {
-  assert.doesNotMatch(workflow, /GITHUB_TOKEN|github\.token|secrets\./)
-  assert.doesNotMatch(script, /process\.env\.GITHUB_TOKEN/)
-  assert.doesNotMatch(script, /authorization:\s*['"]Bearer /)
-})
-
-test('public metadata smoke uses only unauthenticated GitHub REST GET', () => {
-  assert.match(script, /https:\/\/api\.github\.com\/repos\//)
-  assert.match(script, /const response = await fetch\(endpoint/)
-  assert.doesNotMatch(script, /headers:\s*\{[^}]*authorization/s)
+  assert.doesNotMatch(workflow, /secrets\./)
+  assert.equal(workflow.split('github.token').length, 2)
+  // The one step with the token comes first, calls only gh, and only reads.
+  const checkout = workflow.indexOf('actions/checkout')
+  const step = workflow.slice(workflow.indexOf('steps:'), checkout)
+  assert.match(step, /GH_TOKEN: \$\{\{ github\.token \}\}/)
+  assert.doesNotMatch(step, /\bnode\b|npm|--method|-X |-f |-F |--input/)
+  assert.doesNotMatch(workflow.slice(checkout), /TOKEN|\$\{\{/)
+  assert.doesNotMatch(script, /GH_TOKEN|GITHUB_TOKEN|authorization/i)
 })

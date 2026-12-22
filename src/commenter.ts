@@ -1,6 +1,12 @@
 import {getInput, info, warning} from '@actions/core'
 // eslint-disable-next-line camelcase
 import {context as github_context} from '@actions/github'
+import {
+  findOutdated,
+  OUTDATED_MARKER,
+  outdatedBody,
+  type ReviewedState
+} from './deep-outdated'
 import {octokit} from './octokit'
 import {
   findTrustedTaggedComment,
@@ -281,7 +287,87 @@ ${tag}`
       this.botLogin,
       [COMMENT_TAG, COMMENT_REPLY_TAG]
     )
-    return bodies.map(body => body.replaceAll(COMMENT_REPLY_TAG, COMMENT_TAG))
+    // A defect that comes back after its comment was retired is new again.
+    return bodies
+      .filter(body => !body.includes(OUTDATED_MARKER))
+      .map(body => body.replaceAll(COMMENT_REPLY_TAG, COMMENT_TAG))
+  }
+
+  /**
+   * Marks earlier findings as outdated and closes their threads. Best effort:
+   * the review is already published, so a refusal here must not fail the job.
+   */
+  async retireOutdated(
+    pullNumber: number,
+    state: Omit<ReviewedState, 'botLogin'>,
+    headSha: string
+  ): Promise<number> {
+    let retired = 0
+    try {
+      const outdated = findOutdated(await this.listReviewComments(pullNumber), {
+        ...state,
+        botLogin: this.botLogin
+      })
+      if (outdated.length === 0) return 0
+      for (const comment of outdated) {
+        await octokit.pulls.updateReviewComment({
+          owner: repo.owner,
+          repo: repo.repo,
+          // eslint-disable-next-line camelcase
+          comment_id: comment.id,
+          body: outdatedBody(comment.body, headSha)
+        })
+        retired++
+      }
+      await this.resolveThreads(pullNumber, new Set(outdated.map(c => c.id)))
+    } catch (e) {
+      warning(`Could not retire all outdated comments: ${e}`)
+    }
+    return retired
+  }
+
+  /** Some tokens may edit comments but not resolve threads. */
+  private async resolveThreads(
+    pullNumber: number,
+    commentIds: ReadonlySet<number>
+  ): Promise<void> {
+    try {
+      const threads: string[] = []
+      let after: string | null = null
+      do {
+        const page: any = await octokit.graphql(
+          `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+            repository(owner: $owner, name: $repo) {
+              pullRequest(number: $number) {
+                reviewThreads(first: 100, after: $after) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes { id isResolved comments(first: 1) { nodes { databaseId } } }
+                }
+              }
+            }
+          }`,
+          {owner: repo.owner, repo: repo.repo, number: pullNumber, after}
+        )
+        const {nodes, pageInfo} = page.repository.pullRequest.reviewThreads
+        for (const thread of nodes) {
+          const first = thread.comments.nodes[0]?.databaseId
+          if (!thread.isResolved && commentIds.has(first)) {
+            threads.push(thread.id)
+          }
+        }
+        after = pageInfo.hasNextPage ? pageInfo.endCursor : null
+      } while (after)
+      for (const threadId of threads) {
+        await octokit.graphql(
+          `mutation($threadId: ID!) {
+            resolveReviewThread(input: {threadId: $threadId}) { thread { id } }
+          }`,
+          {threadId}
+        )
+      }
+    } catch {
+      info('Outdated comments were marked, but this token cannot resolve them')
+    }
   }
 
   async submitReview(

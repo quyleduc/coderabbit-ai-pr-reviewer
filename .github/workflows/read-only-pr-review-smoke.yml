@@ -12,6 +12,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # Unauthenticated API calls share a small hourly limit per runner address.
+      # Only this step sees the token; it runs before any PR code is present.
+      - name: Download pull request data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir "$RUNNER_TEMP/pr"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$RUNNER_TEMP/pr/pull.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" > "$RUNNER_TEMP/pr/files.json"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

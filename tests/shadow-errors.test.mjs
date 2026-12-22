@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {classifyShadowFailure} from '../src/shadow-errors.ts'
+import {classifyShadowFailure, shadowOutcome} from '../src/shadow-errors.ts'
 
 test('classifies provider and validation failures with bounded codes', () => {
   const cases = [
@@ -30,4 +30,14 @@ test('does not expose arbitrary thrown text in the diagnostic code', () => {
   const secret = 'provider response included api-key=do-not-log'
   assert.equal(classifyShadowFailure(new Error(secret)), 'shadow_review_failed')
   assert.equal(classifyShadowFailure(secret), 'shadow_review_failed')
+})
+
+test('a run that reviewed nothing is not reported as passed', () => {
+  const outcome = (status, filesReviewed, ...incompleteReasons) => shadowOutcome({status, filesReviewed, incompleteReasons})
+  assert.equal(outcome('complete', 3), 'ok')
+  assert.equal(outcome('inconclusive', 0, 'provider_rate_limit'), 'failed')
+  assert.equal(outcome('inconclusive', 0, 'patch_limit:a.c'), 'failed')
+  assert.equal(outcome('inconclusive', 2, 'provider_rate_limit'), 'warning')
+  assert.equal(outcome('inconclusive', 0, 'no_eligible_files'), 'warning')
+  assert.equal(outcome('inconclusive', 0, 'stale_pr'), 'warning')
 })

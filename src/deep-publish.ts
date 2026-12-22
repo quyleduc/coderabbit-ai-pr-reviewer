@@ -197,6 +197,7 @@ export async function deepReview(
     )
   }
 
+  let retired = 0
   const complete = incomplete.length === 0
   const render = (rows: number): string =>
     [
@@ -206,6 +207,7 @@ export async function deepReview(
       `* New findings: ${selected.length}`,
       `* Already posted: ${result.findings.length - fresh.length}`,
       `* Rejected on verification: ${result.rejected}`,
+      retired > 0 ? `* Earlier comments now outdated: ${retired}` : '',
       result.invalid > 0 ? `* Dropped, no source match: ${result.invalid}` : '',
       omitted > 0 ? `* Over the limit of ${MAX_DEEP_FINDINGS}: ${omitted}` : '',
       listSection(
@@ -239,6 +241,25 @@ export async function deepReview(
   const published =
     selected.length === 0 ||
     (await commenter.submitReview(pr.number, headSha, status))
+  // A dropped finding may be the old one again, so then nothing is retired.
+  if (published && result.invalid === 0) {
+    retired = await commenter.retireOutdated(
+      pr.number,
+      {
+        repo: input.repo,
+        changedPaths: [...job.selected, ...job.ignored].map(
+          file => file.filename
+        ),
+        // Both passes must have finished: either may have found the old one.
+        reviewedFiles: result.reviewedFiles.filter(
+          path => !incomplete.some(entry => entry.startsWith(`${path} (`))
+        ),
+        findings: result.findings,
+        minor: result.minor
+      },
+      headSha
+    )
+  }
   const summary = plainText(result.summaries.join('\n\n')).slice(
     0,
     MAX_SUMMARY_CHARS
@@ -247,7 +268,7 @@ export async function deepReview(
     [
       '## Deep review',
       summary,
-      status,
+      fitSections(render),
       `${SHORT_SUMMARY_START_TAG}${summary}\n${SHORT_SUMMARY_END_TAG}`,
       complete && published ? job.completionMarker : job.previousCommitsBlock
     ]

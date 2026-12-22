@@ -198,25 +198,17 @@ async function main() {
     throw new Error('Invalid repository name in GitHub Actions environment')
   }
 
-  const url = 'https://api.github.com/repos/' + repository + '/pulls/' + number
-  const readApi = async endpoint => {
-    const response = await fetch(endpoint, {
-      headers: {
-        accept: 'application/vnd.github+json',
-        'user-agent': 'coderabbit-readonly-smoke',
-        'x-github-api-version': '2022-11-28'
-      }
-    })
-    if (!response.ok) throw new Error('GitHub read-only HTTP ' + response.status)
-    return response.json()
-  }
-  const currentPR = await readApi(url)
+  // Saved by an earlier workflow step, so PR code never holds a token.
+  const saved = name =>
+    JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/pr/' + name + '.json', 'utf8'))
+  const pull = saved('pull')
+  const pages = saved('files')
+  if (pull.number !== number) throw new Error('Saved data belongs to another PR')
   const result = await smokeReadOnlyPullRequest({
     expectedHead,
-    expectedFileCount: currentPR.changed_files,
-    fetchHead: async () => (await readApi(url)).head.sha,
-    fetchPage: async (page, pageSize) =>
-      readApi(url + '/files?per_page=' + pageSize + '&page=' + page)
+    expectedFileCount: pull.changed_files,
+    fetchHead: async () => pull.head.sha,
+    fetchPage: async page => pages[page - 1] ?? []
   })
   console.log(JSON.stringify(result, null, 2))
   if (process.env.GITHUB_STEP_SUMMARY) {

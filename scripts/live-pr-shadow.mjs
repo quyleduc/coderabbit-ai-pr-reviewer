@@ -6,7 +6,7 @@ import {processStructuredReview} from '../src/review-protocol.ts'
 import {loadCompletePullRequestFiles, verifyPullRequestPatch} from '../src/pr-files.ts'
 import {resolveLlmConnection} from '../src/llm-provider.ts'
 import {requestLlmText} from '../src/llm-adapters.ts'
-import {classifyShadowFailure} from '../src/shadow-errors.ts'
+import {classifyShadowFailure, shadowOutcome} from '../src/shadow-errors.ts'
 
 const MAX_FILES = 20
 const MAX_HUNKS = 100
@@ -201,6 +201,14 @@ async function main() {
     findings: result.findings.length,
     incompleteReasons: result.incompleteReasons
   }))
+  // Reasons may hold file names, so only their fixed code reaches the annotation.
+  const reasons = [...new Set(result.incompleteReasons.map(reason => reason.split(':')[0]))].join(', ')
+  const outcome = shadowOutcome(result)
+  if (outcome !== 'ok') {
+    console.log('::' + (outcome === 'failed' ? 'error' : 'warning') + '::Shadow reviewed ' +
+      result.filesReviewed + ' of ' + eligible.length + ' files: ' + reasons)
+  }
+  if (outcome === 'failed') process.exitCode = 1
 }
 try {
   await main()
@@ -214,5 +222,6 @@ try {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY,
       '\n## PR review shadow run\n\n**Status:** inconclusive (' + code + ')\n')
   }
-  process.exitCode = 0
+  console.log('::' + (code === 'stale_pr' ? 'warning' : 'error') + '::Shadow did not run: ' + code)
+  process.exitCode = code === 'stale_pr' ? 0 : 1
 }
