@@ -248,3 +248,13 @@ test('mistral: notes stay inside tool results, thinking is replayed and the cach
   assert.match(bodies[0].prompt_cache_key, /^[0-9a-f]{64}$/)
   assert.equal(bodies[0].prompt_cache_key, bodies[1].prompt_cache_key)
 })
+
+test('the verifier can lower a severity but not raise it, and the language is named', async () => {
+  const judge = severity => ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', severity, reason: 'x'}]}]
+  const lowered = await run(P, [[review()], [judge('low')]])
+  assert.equal(lowered.result.findings[0].severity, 'low')
+  assert.match(lowered.result.findings[0].message, /^\*\*LOW \//)
+  assert.match(lowered.requests[0].body.messages[1].content, /in Vietnamese \(vi\), whatever language[^]*$/)
+  const raised = await run(P, [[review([{...finding, severity: 'medium'}])], [judge('high')]])
+  assert.equal(raised.result.findings[0].severity, 'medium')
+})
