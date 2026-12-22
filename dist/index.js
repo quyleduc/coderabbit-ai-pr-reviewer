@@ -82014,6 +82014,18 @@ function quotes(actual, quote) {
         (wanted.length >= 100 && line.startsWith(squash(wanted.replace(/…$/, '')))));
 }
 const squash = (value) => value.trim().replace(/\s+/g, ' ');
+/** The claimed line if it matches, else the only line that does. */
+function locateQuote(claimed, quote, 
+// eslint-disable-next-line no-unused-vars
+textAt, candidates) {
+    if (typeof quote !== 'string' || squash(quote).length < 4)
+        return claimed;
+    const matches = (line) => quotes(textAt(line) ?? '', quote);
+    if (matches(claimed))
+        return claimed;
+    const found = [...candidates].filter(matches);
+    return found.length === 1 ? found[0] : claimed;
+}
 function requiredText(value, name, max) {
     if (typeof value !== 'string' || value.trim().length < 3) {
         throw new Error(`${name} is missing`);
@@ -82033,7 +82045,9 @@ function parseCandidate(raw, added, repo) {
     const lines = added.get(path);
     if (!lines)
         throw new Error(`"${path}" is not a changed file in this review`);
-    const line = Number(item.line);
+    // A right quote with a wrong number is repaired here; asking the model again
+    // would resend the whole conversation.
+    const line = locateQuote(Number(item.line), item.evidence, number => lines.texts.get(number), lines.texts.keys());
     const source = lines.texts.get(line);
     if (source === undefined) {
         throw new Error(`${path}:${line} is not an added line`);
@@ -82053,9 +82067,9 @@ function parseCandidate(raw, added, repo) {
         .map(rawSupport => {
         const entry = deep_review_record(rawSupport);
         const at = normalizeRepoPath(String(entry?.path ?? ''));
-        const number = Number(entry?.line);
-        const content = repo.files.get(at);
-        const actual = content === undefined ? undefined : sourceLines(content)[number - 1];
+        const content = sourceLines(repo.files.get(at) ?? '');
+        const number = locateQuote(Number(entry?.line), entry?.quote, index => content[index - 1], content.map((_, index) => index + 1));
+        const actual = content[number - 1];
         if (actual === undefined ||
             typeof entry?.quote !== 'string' ||
             !entry.quote.trim() ||
@@ -82172,6 +82186,7 @@ function reviewPrompt(input, batch, shown, focus) {
             ? `## Changed tests, documents and settings (untrusted)\n${rest.join('\n\n')}`
             : '',
         FOCUS[focus],
+        `Trace at least ${Math.min(8, 2 * runtime.length)} different risky points and list them in checks.`,
         hints.length > 0
             ? `## Inconsistent error handling found by static search\nThe same operation is protected in one place and bare in another. Answer each in checks: what happens to the program when it fails here?\n${hints.join('\n')}`
             : '',
@@ -82340,6 +82355,7 @@ async function runDeepReview(input) {
         // Small models skip the investigation unless an empty one is refused.
         const wantedChecks = Math.min(8, 2 * batch.filter(file => isRuntimeCode(file.path)).length);
         let askedForChecks = false;
+        let unavailable = false;
         const onSubmit = (raw) => {
             const checks = Array.isArray(raw.checks) ? raw.checks : [];
             if (checks.length < wantedChecks && !askedForChecks) {
@@ -82430,12 +82446,16 @@ async function runDeepReview(input) {
                 // Adapter errors are fixed strings that never carry provider bodies.
                 log(`Deep review session failed: ${error.message}`);
                 fail(`${label}model request failed`);
+                unavailable = true;
             }
             // Findings proven before a failed correction round are still good.
             return latest;
         };
         const submissions = [await review('behavior')];
-        if (input.passes === 2 && batch.some(file => isRuntimeCode(file.path))) {
+        // A provider that refused the first pass would refuse the second as well.
+        if (!unavailable &&
+            input.passes === 2 &&
+            batch.some(file => isRuntimeCode(file.path))) {
             submissions.push(await review('failure'));
         }
         const candidates = [];

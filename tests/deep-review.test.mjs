@@ -116,7 +116,7 @@ for (const protocol of Object.keys(wire)) {
 const P = 'openai-chat-completions'
 
 test('bad evidence is sent back, and valid findings survive repeated bad ones', async () => {
-  const bad = {...finding, line: 1}
+  const bad = {...finding, line: 1, evidence: 'return cfg->timeout;'}
   const {result, requests} = await run(P, [
     [review([finding, bad])], [review([finding, bad])], [review([finding, bad])], [verdict('confirmed')]
   ])
@@ -126,7 +126,7 @@ test('bad evidence is sent back, and valid findings survive repeated bad ones', 
 })
 
 test('invented supporting code is refused', async () => {
-  const fake = {...finding, support: [{path: 'src/config.c', line: 1, quote: 'return NULL;'}]}
+  const fake = {...finding, support: [{path: 'src/config.c', line: 1, quote: 'return malloc(8);'}]}
   const {requests} = await run(P, [[review([fake])], [review([])]])
   assert.match(requests[1].body.messages.at(-1).content, /support quote does not match src\/config\.c:1/)
 })
@@ -169,7 +169,7 @@ test('large PRs are split and overflow is disclosed', async () => {
 })
 
 test('valid findings survive when the correction round fails', async () => {
-  const {result} = await run(P, [[review([finding, {...finding, line: 1}])], 500, [verdict('confirmed')]])
+  const {result} = await run(P, [[review([finding, {...finding, line: 1, evidence: 'made_up();'}])], 500, [verdict('confirmed')]])
   assert.equal(result.findings.length, 1)
   assert.equal(result.invalid, 1)
   assert.deepEqual(result.incomplete, ['src/run.c (model request failed)'])
@@ -304,4 +304,17 @@ test('a submission without traced checks is sent back once', async () => {
   assert.deepEqual(result.incomplete, [])
   const good = await run(P, [[review([])]])
   assert.equal(good.result.checks.length, 8)
+})
+
+test('a unique quote with a wrong line number is repaired without another turn', async () => {
+  const off = {...finding, line: 1, support: [{path: 'src/config.c', line: 9, quote: 'return NULL;'}]}
+  const {result, requests} = await run(P, [[review([off])], [verdict('confirmed')]])
+  assert.equal(requests.length, 2)
+  assert.equal(result.findings[0].startLine, 2)
+  assert.match(result.findings[0].message, /src\/config\.c:2/)
+})
+
+test('the second pass is skipped when the provider refuses the first', async () => {
+  const {result} = await run(P, [429], {passes: 2})
+  assert.deepEqual(result.incomplete, ['src/run.c (model request failed)'])
 })

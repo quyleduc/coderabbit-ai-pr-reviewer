@@ -367,6 +367,21 @@ function quotes(actual: string, quote: string): boolean {
 
 const squash = (value: string): string => value.trim().replace(/\s+/g, ' ')
 
+/** The claimed line if it matches, else the only line that does. */
+function locateQuote(
+  claimed: number,
+  quote: unknown,
+  // eslint-disable-next-line no-unused-vars
+  textAt: (line: number) => string | undefined,
+  candidates: Iterable<number>
+): number {
+  if (typeof quote !== 'string' || squash(quote).length < 4) return claimed
+  const matches = (line: number): boolean => quotes(textAt(line) ?? '', quote)
+  if (matches(claimed)) return claimed
+  const found = [...candidates].filter(matches)
+  return found.length === 1 ? found[0] : claimed
+}
+
 function requiredText(value: unknown, name: string, max: number): string {
   if (typeof value !== 'string' || value.trim().length < 3) {
     throw new Error(`${name} is missing`)
@@ -389,7 +404,14 @@ function parseCandidate(
   const path = normalizeRepoPath(String(item.path ?? ''))
   const lines = added.get(path)
   if (!lines) throw new Error(`"${path}" is not a changed file in this review`)
-  const line = Number(item.line)
+  // A right quote with a wrong number is repaired here; asking the model again
+  // would resend the whole conversation.
+  const line = locateQuote(
+    Number(item.line),
+    item.evidence,
+    number => lines.texts.get(number),
+    lines.texts.keys()
+  )
   const source = lines.texts.get(line)
   if (source === undefined) {
     throw new Error(`${path}:${line} is not an added line`)
@@ -411,10 +433,14 @@ function parseCandidate(
     .map(rawSupport => {
       const entry = record(rawSupport)
       const at = normalizeRepoPath(String(entry?.path ?? ''))
-      const number = Number(entry?.line)
-      const content = repo.files.get(at)
-      const actual =
-        content === undefined ? undefined : sourceLines(content)[number - 1]
+      const content = sourceLines(repo.files.get(at) ?? '')
+      const number = locateQuote(
+        Number(entry?.line),
+        entry?.quote,
+        index => content[index - 1],
+        content.map((_, index) => index + 1)
+      )
+      const actual = content[number - 1]
       if (
         actual === undefined ||
         typeof entry?.quote !== 'string' ||
@@ -563,6 +589,10 @@ function reviewPrompt(
         )}`
       : '',
     FOCUS[focus],
+    `Trace at least ${Math.min(
+      8,
+      2 * runtime.length
+    )} different risky points and list them in checks.`,
     hints.length > 0
       ? `## Inconsistent error handling found by static search\nThe same operation is protected in one place and bare in another. Answer each in checks: what happens to the program when it fails here?\n${hints.join(
           '\n'
@@ -777,6 +807,7 @@ export async function runDeepReview(
       2 * batch.filter(file => isRuntimeCode(file.path)).length
     )
     let askedForChecks = false
+    let unavailable = false
     const onSubmit = (
       raw: Record<string, unknown>
     ): SubmitCheck<Submission> => {
@@ -873,13 +904,19 @@ export async function runDeepReview(
         // Adapter errors are fixed strings that never carry provider bodies.
         log(`Deep review session failed: ${(error as Error).message}`)
         fail(`${label}model request failed`)
+        unavailable = true
       }
       // Findings proven before a failed correction round are still good.
       return latest
     }
 
     const submissions = [await review('behavior')]
-    if (input.passes === 2 && batch.some(file => isRuntimeCode(file.path))) {
+    // A provider that refused the first pass would refuse the second as well.
+    if (
+      !unavailable &&
+      input.passes === 2 &&
+      batch.some(file => isRuntimeCode(file.path))
+    ) {
       submissions.push(await review('failure'))
     }
     const candidates: Candidate[] = []
