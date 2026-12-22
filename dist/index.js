@@ -81518,7 +81518,9 @@ function canReach(repo, user, modules) {
     return false;
 }
 /** Definitions the given lines rely on, and callers of what they change. */
-function relatedCode(repo, focus, shown, budget) {
+function relatedCode(repo, focus, shown, budget, 
+/** Files shown elsewhere in the prompt. */
+skip = new Set()) {
     /** Name -> language families that use it. */
     const used = new Map();
     /** Changed symbol -> modules that define it. */
@@ -81556,6 +81558,8 @@ function relatedCode(repo, focus, shown, budget) {
     const parts = [];
     let left = budget;
     const push = (path, range, label) => {
+        if (skip.has(path))
+            return true;
         const lines = sourceLines(repo.files.get(path) ?? '');
         const text = shown
             .unseen(path, {
@@ -82009,7 +82013,7 @@ function reviewPrompt(input, batch, shown, focus) {
             path: file.path,
             lines: [...new Set([...patch.added, ...patch.removed.keys()])]
         };
-    }), shown, Math.min(RELATED_CHARS, input.maxContextTokens / 2));
+    }), shown, Math.min(RELATED_CHARS, input.maxContextTokens / 2), new Set(batch.map(file => file.path).filter(path => !isRuntimeCode(path))));
     const inBatch = new Set(batch.map(file => file.path));
     const others = [
         ...input.files.map(file => file.path).filter(path => !inBatch.has(path)),

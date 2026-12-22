@@ -406,7 +406,9 @@ export function relatedCode(
   repo: RepoSnapshot,
   focus: ReadonlyArray<{path: string; lines: readonly number[]}>,
   shown: ShownCode,
-  budget: number
+  budget: number,
+  /** Files shown elsewhere in the prompt. */
+  skip: ReadonlySet<string> = new Set()
 ): string {
   /** Name -> language families that use it. */
   const used = new Map<string, Set<string>>()
@@ -441,6 +443,7 @@ export function relatedCode(
   const parts: string[] = []
   let left = budget
   const push = (path: string, range: Range, label: string): boolean => {
+    if (skip.has(path)) return true
     const lines = sourceLines(repo.files.get(path) ?? '')
     const text = shown
       .unseen(path, {

@@ -517,7 +517,8 @@ function reviewPrompt(
       }
     }),
     shown,
-    Math.min(RELATED_CHARS, input.maxContextTokens / 2)
+    Math.min(RELATED_CHARS, input.maxContextTokens / 2),
+    new Set(batch.map(file => file.path).filter(path => !isRuntimeCode(path)))
   )
   const inBatch = new Set(batch.map(file => file.path))
   const others = [
