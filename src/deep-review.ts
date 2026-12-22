@@ -3,7 +3,6 @@
  * the PR head, then a second, fresh session tries to refute each finding.
  * No shell, no code execution, no network tools and no GitHub writes here.
  */
-import {createHash} from 'node:crypto'
 // eslint-disable-next-line import/extensions
 import type {AgentSession, ReviewUsage, ToolSpec} from './agent-llm.ts'
 // eslint-disable-next-line import/extensions
@@ -23,6 +22,8 @@ import {
   unhandledStates
   // eslint-disable-next-line import/extensions
 } from './deep-context.ts'
+// eslint-disable-next-line import/extensions
+import {deepMarker} from './deep-outdated.ts'
 // eslint-disable-next-line import/extensions
 import {parseFix, renderFix, type Fix} from './deep-fix.ts'
 import {
@@ -564,9 +565,7 @@ function formatFinding(
   if (!verified) parts.push('_Not independently verified._')
   if (fix) parts.push(renderFix(fix))
   const marker = item.uniqueEvidence
-    ? `<!-- coderabbit:deep-finding-v1:${createHash('sha256')
-        .update(JSON.stringify([item.path, item.ruleId, squash(item.evidence)]))
-        .digest('hex')} -->`
+    ? deepMarker(item.path, item.ruleId, item.evidence)
     : undefined
   if (marker) parts.push(marker)
   return {

@@ -78,10 +78,12 @@ __nccwpck_require__.d(__webpack_exports__, {
 var core = __nccwpck_require__(7484);
 // EXTERNAL MODULE: ./node_modules/@actions/github/lib/github.js + 3 modules
 var github = __nccwpck_require__(722);
+// EXTERNAL MODULE: ./lib/deep-outdated.js
+var deep_outdated = __nccwpck_require__(6861);
 // EXTERNAL MODULE: ./lib/octokit.js + 4 modules
 var octokit = __nccwpck_require__(1150);
 // EXTERNAL MODULE: ./lib/review-dedup.js
-var review_dedup = __nccwpck_require__(3055);
+var review_dedup = __nccwpck_require__(5436);
 ;// CONCATENATED MODULE: ./lib/review-publication.js
 /**
  * On unknown GitHub API outcomes, return an explicit failure. Never retry
@@ -143,6 +145,7 @@ async function publishReviewBatch(pending, commitId, body, transport) {
 ;// CONCATENATED MODULE: ./lib/commenter.js
 
 // eslint-disable-next-line camelcase
+
 
 
 
@@ -342,7 +345,75 @@ ${tag}`;
             });
             return response.data;
         }, this.botLogin, [COMMENT_TAG, COMMENT_REPLY_TAG]);
-        return bodies.map(body => body.replaceAll(COMMENT_REPLY_TAG, COMMENT_TAG));
+        // A defect that comes back after its comment was retired is new again.
+        return bodies
+            .filter(body => !body.includes(deep_outdated/* OUTDATED_MARKER */.sl))
+            .map(body => body.replaceAll(COMMENT_REPLY_TAG, COMMENT_TAG));
+    }
+    /**
+     * Marks earlier findings as outdated and closes their threads. Best effort:
+     * the review is already published, so a refusal here must not fail the job.
+     */
+    async retireOutdated(pullNumber, state, headSha) {
+        let retired = 0;
+        try {
+            const outdated = (0,deep_outdated/* findOutdated */.AM)(await this.listReviewComments(pullNumber), {
+                ...state,
+                botLogin: this.botLogin
+            });
+            if (outdated.length === 0)
+                return 0;
+            for (const comment of outdated) {
+                await octokit/* octokit */.A.pulls.updateReviewComment({
+                    owner: repo.owner,
+                    repo: repo.repo,
+                    // eslint-disable-next-line camelcase
+                    comment_id: comment.id,
+                    body: (0,deep_outdated/* outdatedBody */.np)(comment.body, headSha)
+                });
+                retired++;
+            }
+            await this.resolveThreads(pullNumber, new Set(outdated.map(c => c.id)));
+        }
+        catch (e) {
+            (0,core.warning)(`Could not retire all outdated comments: ${e}`);
+        }
+        return retired;
+    }
+    /** Some tokens may edit comments but not resolve threads. */
+    async resolveThreads(pullNumber, commentIds) {
+        try {
+            const threads = [];
+            let after = null;
+            do {
+                const page = await octokit/* octokit */.A.graphql(`query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+            repository(owner: $owner, name: $repo) {
+              pullRequest(number: $number) {
+                reviewThreads(first: 100, after: $after) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes { id isResolved comments(first: 1) { nodes { databaseId } } }
+                }
+              }
+            }
+          }`, { owner: repo.owner, repo: repo.repo, number: pullNumber, after });
+                const { nodes, pageInfo } = page.repository.pullRequest.reviewThreads;
+                for (const thread of nodes) {
+                    const first = thread.comments.nodes[0]?.databaseId;
+                    if (!thread.isResolved && commentIds.has(first)) {
+                        threads.push(thread.id);
+                    }
+                }
+                after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+            } while (after);
+            for (const threadId of threads) {
+                await octokit/* octokit */.A.graphql(`mutation($threadId: ID!) {
+            resolveReviewThread(input: {threadId: $threadId}) { thread { id } }
+          }`, { threadId });
+            }
+        }
+        catch {
+            (0,core.info)('Outdated comments were marked, but this token cannot resolve them');
+        }
     }
     async submitReview(pullNumber, commitId, statusMsg) {
         const body = `${COMMENT_GREETING}\n\n${statusMsg}\n`;
@@ -1006,6 +1077,73 @@ function createAstContextProvider(options) {
             return out.slice(0, maxCandidates);
         }
     };
+}
+
+
+/***/ }),
+
+/***/ 6861:
+/***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
+
+"use strict";
+/* harmony export */ __nccwpck_require__.d(__webpack_exports__, {
+/* harmony export */   AM: () => (/* binding */ findOutdated),
+/* harmony export */   hq: () => (/* binding */ deepMarker),
+/* harmony export */   np: () => (/* binding */ outdatedBody),
+/* harmony export */   sl: () => (/* binding */ OUTDATED_MARKER)
+/* harmony export */ });
+/* harmony import */ var node_crypto__WEBPACK_IMPORTED_MODULE_0__ = __nccwpck_require__(7598);
+/* harmony import */ var node_crypto__WEBPACK_IMPORTED_MODULE_0___default = /*#__PURE__*/__nccwpck_require__.n(node_crypto__WEBPACK_IMPORTED_MODULE_0__);
+/* harmony import */ var _repo_snapshot_js__WEBPACK_IMPORTED_MODULE_1__ = __nccwpck_require__(3055);
+/** Finds earlier deep-review comments whose cited line is gone from the PR. */
+
+// eslint-disable-next-line import/extensions
+
+const PREFIX = 'coderabbit:deep-finding-v1:';
+const OUTDATED_MARKER = '<!-- coderabbit:deep-outdated-v1 -->';
+const MAX_OUTDATED = 30;
+/** Stable across rewording: same file, same rule, same cited line. */
+function deepMarker(path, rule, line) {
+    const key = JSON.stringify([path, rule, line.trim().replace(/\s+/g, ' ')]);
+    return `<!-- ${PREFIX}${(0,node_crypto__WEBPACK_IMPORTED_MODULE_0__.createHash)('sha256').update(key).digest('hex')} -->`;
+}
+const ruleOf = (body) => /^\*\*(?:HIGH|MEDIUM|LOW) \/ ([A-Z][A-Z0-9_]*)\*\*$/m.exec(body)?.[1];
+/**
+ * A changed line does not prove a fix. A comment counts as outdated only if
+ * this run reviewed the file again and found nothing of the same kind in it.
+ * Threads with a reply are left to the people in them.
+ */
+function findOutdated(comments, state) {
+    const answered = new Set(comments.map(comment => comment.in_reply_to_id));
+    const reviewed = new Set(state.reviewedFiles);
+    const reported = new Set(state.findings.map(item => `${ruleOf(item.message)} ${item.path}`));
+    const { files, omitted } = state.repo;
+    return comments
+        .filter(({ id, path, body, user, in_reply_to_id: parent }) => {
+        const rule = ruleOf(body ?? '');
+        if (!body ||
+            !rule ||
+            parent ||
+            answered.has(id) ||
+            user?.login !== state.botLogin ||
+            !body.includes(PREFIX) ||
+            body.includes(OUTDATED_MARKER) ||
+            omitted.has(path) ||
+            reported.has(`${rule} ${path}`) ||
+            state.minor.some(point => point.startsWith(`${path}:`))) {
+            return false;
+        }
+        const exists = files.has(path);
+        if (exists && !reviewed.has(path))
+            return false;
+        // A missing file may have been renamed, so its line may live elsewhere.
+        const places = exists ? [path] : state.changedPaths;
+        return !places.some(place => (0,_repo_snapshot_js__WEBPACK_IMPORTED_MODULE_1__/* .sourceLines */ .Jj)(files.get(place) ?? '').some(line => body.includes(deepMarker(path, rule, line))));
+    })
+        .slice(0, MAX_OUTDATED);
+}
+function outdatedBody(body, headSha) {
+    return `> **Outdated:** the cited line is gone as of ${headSha.slice(0, 7)}, and a new review of the code did not report this again.\n\n${body.trimEnd()}\n${OUTDATED_MARKER}`;
 }
 
 
@@ -1890,7 +2028,7 @@ __nccwpck_require__.r(__webpack_exports__);
 /* harmony import */ var _octokit__WEBPACK_IMPORTED_MODULE_5__ = __nccwpck_require__(1150);
 /* harmony import */ var _options__WEBPACK_IMPORTED_MODULE_6__ = __nccwpck_require__(8259);
 /* harmony import */ var _prompts__WEBPACK_IMPORTED_MODULE_7__ = __nccwpck_require__(9243);
-/* harmony import */ var _review__WEBPACK_IMPORTED_MODULE_8__ = __nccwpck_require__(7388);
+/* harmony import */ var _review__WEBPACK_IMPORTED_MODULE_8__ = __nccwpck_require__(8184);
 /* harmony import */ var _review_comment__WEBPACK_IMPORTED_MODULE_9__ = __nccwpck_require__(2046);
 
 
@@ -2935,6 +3073,261 @@ $comment
 
 /***/ }),
 
+/***/ 3055:
+/***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
+
+"use strict";
+/* harmony export */ __nccwpck_require__.d(__webpack_exports__, {
+/* harmony export */   $Q: () => (/* binding */ clip),
+/* harmony export */   CS: () => (/* binding */ listFiles),
+/* harmony export */   ET: () => (/* binding */ renderLines),
+/* harmony export */   Jj: () => (/* binding */ sourceLines),
+/* harmony export */   NP: () => (/* binding */ normalizeRepoPath),
+/* harmony export */   VM: () => (/* binding */ grep),
+/* harmony export */   sq: () => (/* binding */ parseRepoArchive)
+/* harmony export */ });
+/* harmony import */ var node_zlib__WEBPACK_IMPORTED_MODULE_0__ = __nccwpck_require__(8522);
+/* harmony import */ var node_zlib__WEBPACK_IMPORTED_MODULE_0___default = /*#__PURE__*/__nccwpck_require__.n(node_zlib__WEBPACK_IMPORTED_MODULE_0__);
+/**
+ * In-memory, read-only view of the repository at one commit. The archive is
+ * never written to disk and nothing in it is executed; links are ignored.
+ */
+
+const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
+const MAX_UNPACKED_BYTES = 400 * 1024 * 1024;
+const MAX_TEXT_BYTES = 150 * 1024 * 1024;
+const MAX_FILE_BYTES = 1024 * 1024;
+const BLOCK = 512;
+const MAX_READ_LINES = 400;
+const MAX_LINE_CHARS = 500;
+const MAX_OUTPUT_CHARS = 30000;
+const MAX_MATCHES = 80;
+const MAX_LISTED = 300;
+function field(block, start, length) {
+    const raw = block.subarray(start, start + length);
+    const end = raw.indexOf(0);
+    return raw.subarray(0, end === -1 ? length : end).toString('utf8');
+}
+function paxPath(data) {
+    let offset = 0;
+    while (offset < data.length) {
+        const space = data.indexOf(0x20, offset);
+        if (space === -1)
+            return undefined;
+        const size = Number(data.subarray(offset, space).toString('utf8'));
+        if (!Number.isSafeInteger(size) || size <= 0)
+            return undefined;
+        const entry = data.subarray(space + 1, offset + size - 1).toString('utf8');
+        if (entry.startsWith('path='))
+            return entry.slice(5);
+        offset += size;
+    }
+    return undefined;
+}
+/**
+ * Git calls any file with a NUL byte binary, but source files do contain stray
+ * ones. Keep valid UTF-8 with very few NULs and make those bytes visible.
+ */
+function decodeText(data) {
+    if (!data.includes(0))
+        return data.toString('utf8');
+    let nuls = 0;
+    for (const byte of data)
+        if (byte === 0)
+            nuls++;
+    if (nuls * 1000 > data.length)
+        return null;
+    try {
+        return showNuls(new TextDecoder('utf-8', { fatal: true }).decode(data));
+    }
+    catch {
+        return null;
+    }
+}
+const showNuls = (text) => text.replaceAll('\0', '␀');
+/** Parses a GitHub .tar.gz, dropping its single top-level directory. */
+function parseRepoArchive(archive) {
+    if (archive.byteLength > MAX_ARCHIVE_BYTES) {
+        throw new Error('Repository archive exceeds size limit');
+    }
+    const tar = (0,node_zlib__WEBPACK_IMPORTED_MODULE_0__.gunzipSync)(archive, { maxOutputLength: MAX_UNPACKED_BYTES });
+    const files = new Map();
+    const omitted = new Set();
+    let kept = 0;
+    let longPath;
+    for (let offset = 0; offset + BLOCK <= tar.length;) {
+        const header = tar.subarray(offset, offset + BLOCK);
+        if (header[0] === 0)
+            break;
+        const size = Number.parseInt(field(header, 124, 12).trim() || '0', 8);
+        const start = offset + BLOCK;
+        if (!Number.isSafeInteger(size) || size < 0 || start + size > tar.length) {
+            throw new Error('Repository archive is truncated or malformed');
+        }
+        const data = tar.subarray(start, start + size);
+        offset = start + Math.ceil(size / BLOCK) * BLOCK;
+        const type = String.fromCharCode(header[156]);
+        if (type === 'g')
+            continue;
+        if (type === 'x') {
+            longPath = paxPath(data) ?? longPath;
+            continue;
+        }
+        if (type === 'L') {
+            longPath = field(data, 0, data.length);
+            continue;
+        }
+        const prefix = field(header, 345, 155);
+        const name = field(header, 0, 100);
+        const full = longPath ?? (prefix ? `${prefix}/${name}` : name);
+        longPath = undefined;
+        if (type !== '0' && type !== '\0')
+            continue;
+        const path = full.slice(full.indexOf('/') + 1);
+        if (!path)
+            continue;
+        const content = size > MAX_FILE_BYTES || kept + size > MAX_TEXT_BYTES
+            ? null
+            : decodeText(data);
+        if (content === null) {
+            omitted.add(path);
+            continue;
+        }
+        kept += size;
+        files.set(path, content);
+    }
+    if (files.size === 0)
+        throw new Error('Repository archive has no text files');
+    return { files, omitted };
+}
+/** Never climbs: ".." would let a model reach other API paths. */
+function normalizeRepoPath(raw) {
+    return raw
+        .trim()
+        .split('/')
+        .filter(part => part !== '' && part !== '.' && part !== '..')
+        .join('/');
+}
+function sourceLines(text) {
+    const lines = text.split(/\r?\n/);
+    if (lines[lines.length - 1] === '')
+        lines.pop();
+    return lines;
+}
+const clip = (line) => line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}…` : line;
+function renderLines(text, from = 1, to = Infinity) {
+    const lines = sourceLines(text);
+    const start = Math.max(1, Math.floor(from));
+    const last = Math.min(lines.length, Math.floor(to), start + MAX_READ_LINES - 1);
+    if (start > lines.length) {
+        return `File has only ${lines.length} lines.`;
+    }
+    let out = '';
+    let line = start;
+    for (; line <= last; line++) {
+        const next = `${line}: ${clip(lines[line - 1])}\n`;
+        if (out.length + next.length > MAX_OUTPUT_CHARS)
+            break;
+        out += next;
+    }
+    return line <= lines.length
+        ? `${out}[lines ${start}-${line - 1} of ${lines.length}; read on from ${line}]`
+        : out;
+}
+const inScope = (path, prefix) => !prefix || path === prefix || path.startsWith(`${prefix}/`);
+/** Tells the model what the tools could not see, so silence is not proof. */
+function omittedNote(repo, prefix) {
+    const paths = [...repo.omitted].filter(path => inScope(path, prefix));
+    if (paths.length === 0)
+        return '';
+    const more = paths.length > 20 ? `, and ${paths.length - 20} more` : '';
+    return `\n[not searchable (binary, too large or unavailable): ${paths
+        .slice(0, 20)
+        .join(', ')}${more}]`;
+}
+function requireScope(repo, prefix) {
+    if (!prefix)
+        return;
+    for (const path of repo.files.keys())
+        if (inScope(path, prefix))
+            return;
+    for (const path of repo.omitted)
+        if (inScope(path, prefix))
+            return;
+    throw new Error('No such file or directory at the PR head.');
+}
+function listFiles(repo, rawPrefix) {
+    const prefix = normalizeRepoPath(rawPrefix);
+    const all = [...repo.files.keys()]
+        .filter(path => inScope(path, prefix))
+        .sort();
+    requireScope(repo, prefix);
+    const note = omittedNote(repo, prefix);
+    if (all.length <= MAX_LISTED)
+        return `${all.join('\n')}${note}`;
+    // Too many files: collapse to the next directory level.
+    const skip = prefix ? prefix.length + 1 : 0;
+    const groups = new Map();
+    for (const path of all) {
+        const slash = path.indexOf('/', skip);
+        const key = slash === -1 ? path : `${path.slice(0, slash)}/`;
+        groups.set(key, (groups.get(key) ?? 0) + 1);
+    }
+    const rows = [...groups].map(([key, n]) => key.endsWith('/') ? `${key} (${n} files)` : key);
+    return rows.length <= MAX_LISTED
+        ? `${rows.join('\n')}${note}`
+        : `${rows.slice(0, MAX_LISTED).join('\n')}\n[${rows.length - MAX_LISTED} more entries]${note}`;
+}
+/**
+ * Literal search only. Model- or PR-influenced regular expressions could
+ * backtrack forever, and JavaScript cannot interrupt them.
+ */
+function grep(repo, query, rawPrefix = '', wholeWord = false) {
+    const prefix = normalizeRepoPath(rawPrefix);
+    requireScope(repo, prefix);
+    const note = omittedNote(repo, prefix);
+    const isWord = (char) => char !== undefined && /\w/.test(char);
+    const matches = (line) => {
+        let at = line.indexOf(query);
+        while (at !== -1) {
+            if (!wholeWord ||
+                (!(isWord(query[0]) && isWord(line[at - 1])) &&
+                    !(isWord(query[query.length - 1]) && isWord(line[at + query.length])))) {
+                return true;
+            }
+            at = line.indexOf(query, at + 1);
+        }
+        return false;
+    };
+    const rows = [];
+    let total = 0;
+    let chars = 0;
+    for (const [path, text] of repo.files) {
+        if (!inScope(path, prefix))
+            continue;
+        if (!text.includes(query))
+            continue;
+        for (const [index, line] of sourceLines(text).entries()) {
+            if (!matches(line))
+                continue;
+            total++;
+            const row = `${path}:${index + 1}: ${clip(line.trim())}`;
+            if (rows.length < MAX_MATCHES && chars + row.length < MAX_OUTPUT_CHARS) {
+                rows.push(row);
+                chars += row.length + 1;
+            }
+        }
+    }
+    if (total === 0)
+        return `No matches.${note}`;
+    return rows.length < total
+        ? `${rows.join('\n')}\n[showing ${rows.length} of ${total} matches; narrow with path]${note}`
+        : `${rows.join('\n')}${note}`;
+}
+
+
+/***/ }),
+
 /***/ 2046:
 /***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
 
@@ -3096,7 +3489,7 @@ const handleReviewComment = async (heavyBot, options, prompts) => {
 
 /***/ }),
 
-/***/ 3055:
+/***/ 5436:
 /***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
 
 "use strict";
@@ -3576,7 +3969,7 @@ async function runStructuredReviewWithRepair(reviewPrompt, validate, chat, onRep
 
 /***/ }),
 
-/***/ 7388:
+/***/ 8184:
 /***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
 
 "use strict";
@@ -4224,246 +4617,8 @@ function verifyPullRequestPatch(file) {
     }
 }
 
-// EXTERNAL MODULE: external "node:zlib"
-var external_node_zlib_ = __nccwpck_require__(8522);
-;// CONCATENATED MODULE: ./lib/repo-snapshot.js
-/**
- * In-memory, read-only view of the repository at one commit. The archive is
- * never written to disk and nothing in it is executed; links are ignored.
- */
-
-const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
-const MAX_UNPACKED_BYTES = 400 * 1024 * 1024;
-const MAX_TEXT_BYTES = 150 * 1024 * 1024;
-const MAX_FILE_BYTES = 1024 * 1024;
-const BLOCK = 512;
-const MAX_READ_LINES = 400;
-const MAX_LINE_CHARS = 500;
-const MAX_OUTPUT_CHARS = 30000;
-const MAX_MATCHES = 80;
-const MAX_LISTED = 300;
-function field(block, start, length) {
-    const raw = block.subarray(start, start + length);
-    const end = raw.indexOf(0);
-    return raw.subarray(0, end === -1 ? length : end).toString('utf8');
-}
-function paxPath(data) {
-    let offset = 0;
-    while (offset < data.length) {
-        const space = data.indexOf(0x20, offset);
-        if (space === -1)
-            return undefined;
-        const size = Number(data.subarray(offset, space).toString('utf8'));
-        if (!Number.isSafeInteger(size) || size <= 0)
-            return undefined;
-        const entry = data.subarray(space + 1, offset + size - 1).toString('utf8');
-        if (entry.startsWith('path='))
-            return entry.slice(5);
-        offset += size;
-    }
-    return undefined;
-}
-/**
- * Git calls any file with a NUL byte binary, but source files do contain stray
- * ones. Keep valid UTF-8 with very few NULs and make those bytes visible.
- */
-function decodeText(data) {
-    if (!data.includes(0))
-        return data.toString('utf8');
-    let nuls = 0;
-    for (const byte of data)
-        if (byte === 0)
-            nuls++;
-    if (nuls * 1000 > data.length)
-        return null;
-    try {
-        return showNuls(new TextDecoder('utf-8', { fatal: true }).decode(data));
-    }
-    catch {
-        return null;
-    }
-}
-const showNuls = (text) => text.replaceAll('\0', '␀');
-/** Parses a GitHub .tar.gz, dropping its single top-level directory. */
-function parseRepoArchive(archive) {
-    if (archive.byteLength > MAX_ARCHIVE_BYTES) {
-        throw new Error('Repository archive exceeds size limit');
-    }
-    const tar = (0,external_node_zlib_.gunzipSync)(archive, { maxOutputLength: MAX_UNPACKED_BYTES });
-    const files = new Map();
-    const omitted = new Set();
-    let kept = 0;
-    let longPath;
-    for (let offset = 0; offset + BLOCK <= tar.length;) {
-        const header = tar.subarray(offset, offset + BLOCK);
-        if (header[0] === 0)
-            break;
-        const size = Number.parseInt(field(header, 124, 12).trim() || '0', 8);
-        const start = offset + BLOCK;
-        if (!Number.isSafeInteger(size) || size < 0 || start + size > tar.length) {
-            throw new Error('Repository archive is truncated or malformed');
-        }
-        const data = tar.subarray(start, start + size);
-        offset = start + Math.ceil(size / BLOCK) * BLOCK;
-        const type = String.fromCharCode(header[156]);
-        if (type === 'g')
-            continue;
-        if (type === 'x') {
-            longPath = paxPath(data) ?? longPath;
-            continue;
-        }
-        if (type === 'L') {
-            longPath = field(data, 0, data.length);
-            continue;
-        }
-        const prefix = field(header, 345, 155);
-        const name = field(header, 0, 100);
-        const full = longPath ?? (prefix ? `${prefix}/${name}` : name);
-        longPath = undefined;
-        if (type !== '0' && type !== '\0')
-            continue;
-        const path = full.slice(full.indexOf('/') + 1);
-        if (!path)
-            continue;
-        const content = size > MAX_FILE_BYTES || kept + size > MAX_TEXT_BYTES
-            ? null
-            : decodeText(data);
-        if (content === null) {
-            omitted.add(path);
-            continue;
-        }
-        kept += size;
-        files.set(path, content);
-    }
-    if (files.size === 0)
-        throw new Error('Repository archive has no text files');
-    return { files, omitted };
-}
-/** Never climbs: ".." would let a model reach other API paths. */
-function normalizeRepoPath(raw) {
-    return raw
-        .trim()
-        .split('/')
-        .filter(part => part !== '' && part !== '.' && part !== '..')
-        .join('/');
-}
-function sourceLines(text) {
-    const lines = text.split(/\r?\n/);
-    if (lines[lines.length - 1] === '')
-        lines.pop();
-    return lines;
-}
-const clip = (line) => line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}…` : line;
-function renderLines(text, from = 1, to = Infinity) {
-    const lines = sourceLines(text);
-    const start = Math.max(1, Math.floor(from));
-    const last = Math.min(lines.length, Math.floor(to), start + MAX_READ_LINES - 1);
-    if (start > lines.length) {
-        return `File has only ${lines.length} lines.`;
-    }
-    let out = '';
-    let line = start;
-    for (; line <= last; line++) {
-        const next = `${line}: ${clip(lines[line - 1])}\n`;
-        if (out.length + next.length > MAX_OUTPUT_CHARS)
-            break;
-        out += next;
-    }
-    return line <= lines.length
-        ? `${out}[lines ${start}-${line - 1} of ${lines.length}; read on from ${line}]`
-        : out;
-}
-const inScope = (path, prefix) => !prefix || path === prefix || path.startsWith(`${prefix}/`);
-/** Tells the model what the tools could not see, so silence is not proof. */
-function omittedNote(repo, prefix) {
-    const paths = [...repo.omitted].filter(path => inScope(path, prefix));
-    if (paths.length === 0)
-        return '';
-    const more = paths.length > 20 ? `, and ${paths.length - 20} more` : '';
-    return `\n[not searchable (binary, too large or unavailable): ${paths
-        .slice(0, 20)
-        .join(', ')}${more}]`;
-}
-function requireScope(repo, prefix) {
-    if (!prefix)
-        return;
-    for (const path of repo.files.keys())
-        if (inScope(path, prefix))
-            return;
-    for (const path of repo.omitted)
-        if (inScope(path, prefix))
-            return;
-    throw new Error('No such file or directory at the PR head.');
-}
-function listFiles(repo, rawPrefix) {
-    const prefix = normalizeRepoPath(rawPrefix);
-    const all = [...repo.files.keys()]
-        .filter(path => inScope(path, prefix))
-        .sort();
-    requireScope(repo, prefix);
-    const note = omittedNote(repo, prefix);
-    if (all.length <= MAX_LISTED)
-        return `${all.join('\n')}${note}`;
-    // Too many files: collapse to the next directory level.
-    const skip = prefix ? prefix.length + 1 : 0;
-    const groups = new Map();
-    for (const path of all) {
-        const slash = path.indexOf('/', skip);
-        const key = slash === -1 ? path : `${path.slice(0, slash)}/`;
-        groups.set(key, (groups.get(key) ?? 0) + 1);
-    }
-    const rows = [...groups].map(([key, n]) => key.endsWith('/') ? `${key} (${n} files)` : key);
-    return rows.length <= MAX_LISTED
-        ? `${rows.join('\n')}${note}`
-        : `${rows.slice(0, MAX_LISTED).join('\n')}\n[${rows.length - MAX_LISTED} more entries]${note}`;
-}
-/**
- * Literal search only. Model- or PR-influenced regular expressions could
- * backtrack forever, and JavaScript cannot interrupt them.
- */
-function grep(repo, query, rawPrefix = '', wholeWord = false) {
-    const prefix = normalizeRepoPath(rawPrefix);
-    requireScope(repo, prefix);
-    const note = omittedNote(repo, prefix);
-    const isWord = (char) => char !== undefined && /\w/.test(char);
-    const matches = (line) => {
-        let at = line.indexOf(query);
-        while (at !== -1) {
-            if (!wholeWord ||
-                (!(isWord(query[0]) && isWord(line[at - 1])) &&
-                    !(isWord(query[query.length - 1]) && isWord(line[at + query.length])))) {
-                return true;
-            }
-            at = line.indexOf(query, at + 1);
-        }
-        return false;
-    };
-    const rows = [];
-    let total = 0;
-    let chars = 0;
-    for (const [path, text] of repo.files) {
-        if (!inScope(path, prefix))
-            continue;
-        if (!text.includes(query))
-            continue;
-        for (const [index, line] of sourceLines(text).entries()) {
-            if (!matches(line))
-                continue;
-            total++;
-            const row = `${path}:${index + 1}: ${clip(line.trim())}`;
-            if (rows.length < MAX_MATCHES && chars + row.length < MAX_OUTPUT_CHARS) {
-                rows.push(row);
-                chars += row.length + 1;
-            }
-        }
-    }
-    if (total === 0)
-        return `No matches.${note}`;
-    return rows.length < total
-        ? `${rows.join('\n')}\n[showing ${rows.length} of ${total} matches; narrow with path]${note}`
-        : `${rows.join('\n')}${note}`;
-}
-
+// EXTERNAL MODULE: ./lib/repo-snapshot.js
+var repo_snapshot = __nccwpck_require__(3055);
 ;// CONCATENATED MODULE: ./lib/deep-collect.js
 // eslint-disable-next-line import/extensions
 
@@ -4524,7 +4679,7 @@ async function collectDeepInput(request) {
         reader.mergeBase(baseSha, headSha)
     ]);
     const baseBlobs = await reader.blobs(mergeBase);
-    const parsed = parseRepoArchive(archive);
+    const parsed = (0,repo_snapshot/* parseRepoArchive */.sq)(archive);
     // git archive drops export-ignore files; disclose them instead.
     const omitted = new Set(parsed.omitted);
     if (headBlobs === null) {
@@ -4715,7 +4870,7 @@ const family = (path) => C_LIKE.test(path)
 const COMMENT = /^\s*(?:\/\/|\*(?:[\s/]|$)|\/\*|#\s)/;
 /** Generated one-line files would make the patterns below very slow. */
 const MAX_SEARCH_CHARS = 500;
-const searchableLines = (text) => sourceLines(text).map(line => (line.length > MAX_SEARCH_CHARS ? '' : line));
+const searchableLines = (text) => (0,repo_snapshot/* sourceLines */.Jj)(text).map(line => (line.length > MAX_SEARCH_CHARS ? '' : line));
 const indent = (line) => line.length - line.replace(/^[ \t]+/, '').length;
 /** Lines that sit at the margin without starting or ending a block. */
 const isFiller = (line) => !line.trim() ||
@@ -4870,7 +5025,7 @@ function renderChanged(lines, patch, ranges) {
     const rows = [];
     const removedAt = (line) => {
         for (const text of patch.removed.get(line) ?? []) {
-            rows.push(`-     ${clip(text)}`);
+            rows.push(`-     ${(0,repo_snapshot/* clip */.$Q)(text)}`);
         }
     };
     for (const range of ranges) {
@@ -4878,7 +5033,7 @@ function renderChanged(lines, patch, ranges) {
             rows.push('...');
         for (let line = range.from; line <= range.to; line++) {
             removedAt(line);
-            rows.push(`${patch.added.has(line) ? '+' : ' '}${line}: ${clip(lines[line - 1])}`);
+            rows.push(`${patch.added.has(line) ? '+' : ' '}${line}: ${(0,repo_snapshot/* clip */.$Q)(lines[line - 1])}`);
         }
         if (range.to === lines.length)
             removedAt(lines.length + 1);
@@ -4894,7 +5049,7 @@ function renderChangedFile(file, repo, shown, spare) {
     const patch = parsePatch(file.patch);
     if (content === undefined || patch.hunks.length === 0)
         return file.patch;
-    const lines = sourceLines(content);
+    const lines = (0,repo_snapshot/* sourceLines */.Jj)(content);
     if ([...patch.added].some(line => line > lines.length))
         return file.patch;
     const clamp = (range) => ({
@@ -4966,7 +5121,7 @@ function locate(repo, names, families) {
         }
         if (!present)
             continue;
-        for (const [index, line] of sourceLines(text).entries()) {
+        for (const [index, line] of (0,repo_snapshot/* sourceLines */.Jj)(text).entries()) {
             if (line.length > MAX_SEARCH_CHARS || COMMENT.test(line))
                 continue;
             const seen = new Set();
@@ -5018,7 +5173,7 @@ function usedNames(line) {
 function numbered(lines, range) {
     const rows = [];
     for (let line = range.from; line <= range.to; line++) {
-        rows.push(` ${line}: ${clip(lines[line - 1])}`);
+        rows.push(` ${line}: ${(0,repo_snapshot/* clip */.$Q)(lines[line - 1])}`);
     }
     return rows.join('\n');
 }
@@ -5067,7 +5222,7 @@ skip = new Set()) {
         if (content === undefined || !CODE.test(path))
             continue;
         families.add(family(path));
-        const lines = sourceLines(content);
+        const lines = (0,repo_snapshot/* sourceLines */.Jj)(content);
         for (const line of at) {
             if (line < 1 || line > lines.length)
                 continue;
@@ -5095,7 +5250,7 @@ skip = new Set()) {
     const push = (path, range, label) => {
         if (skip.has(path))
             return true;
-        const lines = sourceLines(repo.files.get(path) ?? '');
+        const lines = (0,repo_snapshot/* sourceLines */.Jj)(repo.files.get(path) ?? '');
         const text = shown
             .unseen(path, {
             from: Math.max(1, range.from),
@@ -5139,7 +5294,7 @@ skip = new Set()) {
         if (defined.length === 0 || defined.length > 4)
             continue;
         for (const place of defined) {
-            push(place.path, definitionRange(sourceLines(repo.files.get(place.path) ?? ''), place.line), `${place.kind} of ${name}`);
+            push(place.path, definitionRange((0,repo_snapshot/* sourceLines */.Jj)(repo.files.get(place.path) ?? ''), place.line), `${place.kind} of ${name}`);
         }
     }
     return parts.join('\n\n');
@@ -5155,7 +5310,7 @@ function findSymbol(repo, name, shown) {
     const out = [];
     const defined = places.filter(place => place.kind !== 'use');
     for (const place of defined.slice(0, 4)) {
-        const lines = sourceLines(repo.files.get(place.path) ?? '');
+        const lines = (0,repo_snapshot/* sourceLines */.Jj)(repo.files.get(place.path) ?? '');
         const range = definitionRange(lines, place.line);
         const parts = shown.unseen(place.path, range);
         out.push(`${place.kind} at ${place.path}:${place.line}${parts.length === 0 ? ' (already shown above)' : ''}`);
@@ -5168,8 +5323,8 @@ function findSymbol(repo, name, shown) {
     const uses = places.filter(place => place.kind === 'use');
     out.push(`${uses.length} uses:`);
     for (const place of uses.slice(0, 30)) {
-        const line = sourceLines(repo.files.get(place.path) ?? '')[place.line - 1];
-        out.push(`${place.path}:${place.line}: ${clip(line.trim())}`);
+        const line = (0,repo_snapshot/* sourceLines */.Jj)(repo.files.get(place.path) ?? '')[place.line - 1];
+        out.push(`${place.path}:${place.line}: ${(0,repo_snapshot/* clip */.$Q)(line.trim())}`);
     }
     if (uses.length > 30)
         out.push(`[${uses.length - 30} more uses]`);
@@ -5186,7 +5341,7 @@ function hasCaller(repo, path, at) {
     const content = repo.files.get(path);
     if (content === undefined || !isRuntimeCode(path))
         return undefined;
-    const lines = sourceLines(content);
+    const lines = (0,repo_snapshot/* sourceLines */.Jj)(content);
     for (const header of [at, ...headersAround(lines, at)]) {
         const text = lines[header - 1] ?? '';
         const name = definedName(text, family(path));
@@ -5314,7 +5469,7 @@ function inconsistentHandling(repo, shown, limit = 10) {
                     const last = chain?.[chain.length - 1];
                     if (!chain || last === undefined)
                         continue;
-                    found.push(`${path}:${at}: ${clip(lines[at - 1].trim())}  [${chain.join(' -> ')} is bare here, but ${last} is inside try at line ${guarded.get(last)}]`);
+                    found.push(`${path}:${at}: ${(0,repo_snapshot/* clip */.$Q)(lines[at - 1].trim())}  [${chain.join(' -> ')} is bare here, but ${last} is inside try at line ${guarded.get(last)}]`);
                     break;
                 }
                 if (found.length >= limit)
@@ -5373,7 +5528,7 @@ function ignoredFailures(repo, shown, limit = 6) {
             // Two functions of one name cannot be told apart by text.
             failing.set(name, failing.has(name)
                 ? null
-                : `${path}:${at + 1}: ${clip(lines[at].trim())}`);
+                : `${path}:${at + 1}: ${(0,repo_snapshot/* clip */.$Q)(lines[at].trim())}`);
         }
     }
     const found = [];
@@ -5386,7 +5541,7 @@ function ignoredFailures(repo, shown, limit = 6) {
                 continue;
             for (const [index, line] of searchableLines(content).entries()) {
                 if (shown.has(path, index + 1) && dropsResult(line, name)) {
-                    calls.push(`  ${path}:${index + 1}: ${clip(line.trim())}`);
+                    calls.push(`  ${path}:${index + 1}: ${(0,repo_snapshot/* clip */.$Q)(line.trim())}`);
                 }
             }
         }
@@ -5470,7 +5625,7 @@ function unhandledStates(repo, shown, limit = 8) {
                         `, ${subject})`
                     ].some(text => body.includes(text)));
                 if (!handled) {
-                    calls.push(`  ${path}:${index + 1}: ${clip(line.trim())}`);
+                    calls.push(`  ${path}:${index + 1}: ${(0,repo_snapshot/* clip */.$Q)(line.trim())}`);
                 }
             }
         }
@@ -5519,7 +5674,7 @@ function fieldOrigins(repo, cited, limit = 12) {
                         continue;
                     skip.add(key);
                     count++;
-                    found.push({ path, line: index + 1, text: clip(line.trim()) });
+                    found.push({ path, line: index + 1, text: (0,repo_snapshot/* clip */.$Q)(line.trim()) });
                     next.push(...fieldsOf(line));
                 }
             }
@@ -5529,6 +5684,8 @@ function fieldOrigins(repo, cited, limit = 12) {
     return found;
 }
 
+// EXTERNAL MODULE: ./lib/deep-outdated.js
+var deep_outdated = __nccwpck_require__(6861);
 ;// CONCATENATED MODULE: ./lib/deep-fix.js
 /** Checks a proposed replacement before it may become a one-click commit. */
 const MAX_FIX_LINES = 10;
@@ -5602,14 +5759,10 @@ var review_protocol = __nccwpck_require__(3123);
 // EXTERNAL MODULE: ./lib/rule-catalog.js
 var rule_catalog = __nccwpck_require__(9574);
 ;// CONCATENATED MODULE: ./lib/deep-review.js
-/**
- * Deep review: a small read-only agent investigates the whole repository at
- * the PR head, then a second, fresh session tries to refute each finding.
- * No shell, no code execution, no network tools and no GitHub writes here.
- */
-
 // eslint-disable-next-line import/extensions
 
+
+// eslint-disable-next-line import/extensions
 
 // eslint-disable-next-line import/extensions
 
@@ -5630,7 +5783,7 @@ const REVIEW_READ_TURNS = 3;
 const MIN_CONFIDENCE = 70;
 const REVIEW_READ_CHARS = 90000;
 const VERIFY_READ_CHARS = 30000;
-const deep_review_MAX_READ_LINES = 400;
+const MAX_READ_LINES = 400;
 const MAX_READ_CHARS = 30000;
 /** Extra characters for whole functions, then for callers and definitions. */
 const EXPAND_CHARS = 40000;
@@ -5883,7 +6036,7 @@ function parseCandidate(raw, added, repo) {
     const item = deep_review_record(raw);
     if (!item)
         throw new Error('finding must be an object');
-    const path = normalizeRepoPath(String(item.path ?? ''));
+    const path = (0,repo_snapshot/* normalizeRepoPath */.NP)(String(item.path ?? ''));
     const lines = added.get(path);
     if (!lines) {
         throw new Error(repo.files.has(path)
@@ -5912,8 +6065,8 @@ function parseCandidate(raw, added, repo) {
         .slice(0, 6)
         .flatMap(rawSupport => {
         const entry = deep_review_record(rawSupport);
-        const at = normalizeRepoPath(String(entry?.path ?? ''));
-        const content = sourceLines(repo.files.get(at) ?? '');
+        const at = (0,repo_snapshot/* normalizeRepoPath */.NP)(String(entry?.path ?? ''));
+        const content = (0,repo_snapshot/* sourceLines */.Jj)(repo.files.get(at) ?? '');
         const number = locateQuote(Number(entry?.line), entry?.quote, index => content[index - 1], content.map((_, index) => index + 1));
         const actual = content[number - 1];
         if (actual === undefined ||
@@ -5960,9 +6113,7 @@ function formatFinding(item, verified, unused = false, fix = null) {
     if (fix)
         parts.push(renderFix(fix));
     const marker = item.uniqueEvidence
-        ? `<!-- coderabbit:deep-finding-v1:${(0,external_node_crypto_.createHash)('sha256')
-            .update(JSON.stringify([item.path, item.ruleId, squash(item.evidence)]))
-            .digest('hex')} -->`
+        ? (0,deep_outdated/* deepMarker */.hq)(item.path, item.ruleId, item.evidence)
         : undefined;
     if (marker)
         parts.push(marker);
@@ -6082,14 +6233,14 @@ function verifyPrompt(candidates, input, shown) {
     const patches = new Map(input.files.map(file => [file.path, file.patch]));
     let left = input.maxContextTokens;
     const code = [...cited].map(([path, lines]) => {
-        const source = sourceLines(input.repo.files.get(path) ?? '');
+        const source = (0,repo_snapshot/* sourceLines */.Jj)(input.repo.files.get(path) ?? '');
         const patch = parsePatch(patches.get(path) ?? '');
         const rows = [];
         for (const line of [...lines].sort((a, b) => a - b)) {
             let block = enclosingBlock(source, line);
             const size = source
                 .slice(block.from - 1, block.to)
-                .reduce((sum, row) => sum + clip(row).length + 8, 0);
+                .reduce((sum, row) => sum + (0,repo_snapshot/* clip */.$Q)(row).length + 8, 0);
             // Many findings with long functions could overflow the context.
             if (size > left) {
                 block = {
@@ -6101,9 +6252,9 @@ function verifyPrompt(candidates, input, shown) {
             for (const part of shown.unseen(path, block)) {
                 for (let at = part.from; at <= part.to; at++) {
                     for (const old of patch.removed.get(at) ?? []) {
-                        rows.push(`-     ${clip(old)}`);
+                        rows.push(`-     ${(0,repo_snapshot/* clip */.$Q)(old)}`);
                     }
-                    rows.push(`${patch.added.has(at) ? '+' : ' '}${at}: ${clip(source[at - 1])}`);
+                    rows.push(`${patch.added.has(at) ? '+' : ' '}${at}: ${(0,repo_snapshot/* clip */.$Q)(source[at - 1])}`);
                 }
                 rows.push('...');
             }
@@ -6147,11 +6298,11 @@ function verifyPrompt(candidates, input, shown) {
 }
 /** Lines already in the conversation are named, not sent again. */
 function readUnseen(path, content, from, to, shown) {
-    const lines = sourceLines(content);
+    const lines = (0,repo_snapshot/* sourceLines */.Jj)(content);
     const start = Math.max(1, Math.floor(from));
     if (start > lines.length)
         return `File has only ${lines.length} lines.`;
-    const end = Math.min(lines.length, Math.floor(to), start + deep_review_MAX_READ_LINES - 1);
+    const end = Math.min(lines.length, Math.floor(to), start + MAX_READ_LINES - 1);
     const rows = [];
     let chars = 0;
     let skipped = 0;
@@ -6161,7 +6312,7 @@ function readUnseen(path, content, from, to, shown) {
             skipped++;
             continue;
         }
-        const row = `${line}: ${clip(lines[line - 1])}`;
+        const row = `${line}: ${(0,repo_snapshot/* clip */.$Q)(lines[line - 1])}`;
         if (chars + row.length > MAX_READ_CHARS)
             break;
         chars += row.length + 1;
@@ -6205,7 +6356,7 @@ async function runDeepReview(input) {
     const renamedFrom = new Map(input.files.map(file => [file.path, file.previousPath]));
     const toolsFor = (shown) => async (call) => {
         const args = call.input ?? {};
-        const path = normalizeRepoPath(String(args.path ?? ''));
+        const path = (0,repo_snapshot/* normalizeRepoPath */.NP)(String(args.path ?? ''));
         const from = Number(args.start_line ?? 1) || 1;
         const to = Number(args.end_line ?? Infinity) || Infinity;
         if (call.name === 'read_file') {
@@ -6223,7 +6374,7 @@ async function runDeepReview(input) {
             if (content === null) {
                 throw new Error('File did not exist before this PR.');
             }
-            return renderLines(content, from, to);
+            return (0,repo_snapshot/* renderLines */.ET)(content, from, to);
         }
         if (call.name === 'grep') {
             const query = args.query;
@@ -6233,13 +6384,13 @@ async function runDeepReview(input) {
                 query.includes('\n')) {
                 throw new Error('query must be 2-200 characters on one line');
             }
-            return grep(repo, query, path, args.whole_word === true);
+            return (0,repo_snapshot/* grep */.VM)(repo, query, path, args.whole_word === true);
         }
         if (call.name === 'find_symbol') {
             return findSymbol(repo, String(args.name ?? '').trim(), shown);
         }
         if (call.name === 'list_files')
-            return listFiles(repo, path);
+            return (0,repo_snapshot/* listFiles */.CS)(repo, path);
         throw new Error('Unknown tool');
     };
     // About a third of the context, leaving the rest for investigation.
@@ -6546,7 +6697,7 @@ var llm_provider = __nccwpck_require__(6717);
 // EXTERNAL MODULE: ./lib/octokit.js + 4 modules
 var octokit = __nccwpck_require__(1150);
 // EXTERNAL MODULE: ./lib/review-dedup.js
-var review_dedup = __nccwpck_require__(3055);
+var review_dedup = __nccwpck_require__(5436);
 ;// CONCATENATED MODULE: ./lib/deep-publish.js
 
 // eslint-disable-next-line camelcase
@@ -6695,6 +6846,7 @@ async function deepReview(commenter, options, job) {
     for (const finding of selected) {
         await commenter.bufferReviewComment(finding.path, finding.startLine, finding.endLine, finding.message, finding.evidence);
     }
+    let retired = 0;
     const complete = incomplete.length === 0;
     const render = (rows) => [
         complete
@@ -6703,6 +6855,7 @@ async function deepReview(commenter, options, job) {
         `* New findings: ${selected.length}`,
         `* Already posted: ${result.findings.length - fresh.length}`,
         `* Rejected on verification: ${result.rejected}`,
+        retired > 0 ? `* Earlier comments now outdated: ${retired}` : '',
         result.invalid > 0 ? `* Dropped, no source match: ${result.invalid}` : '',
         omitted > 0 ? `* Over the limit of ${MAX_DEEP_FINDINGS}: ${omitted}` : '',
         listSection('Minor points, not posted as comments', result.minor, 400, rows),
@@ -6719,11 +6872,22 @@ async function deepReview(commenter, options, job) {
     // completion marker depends on full coverage.
     const published = selected.length === 0 ||
         (await commenter.submitReview(pr.number, headSha, status));
+    // A dropped finding may be the old one again, so then nothing is retired.
+    if (published && result.invalid === 0) {
+        retired = await commenter.retireOutdated(pr.number, {
+            repo: input.repo,
+            changedPaths: [...job.selected, ...job.ignored].map(file => file.filename),
+            // Both passes must have finished: either may have found the old one.
+            reviewedFiles: result.reviewedFiles.filter(path => !incomplete.some(entry => entry.startsWith(`${path} (`))),
+            findings: result.findings,
+            minor: result.minor
+        }, headSha);
+    }
     const summary = plainText(result.summaries.join('\n\n')).slice(0, MAX_SUMMARY_CHARS);
     await commenter.comment([
         '## Deep review',
         summary,
-        status,
+        fitSections(render),
         `${lib_commenter/* SHORT_SUMMARY_START_TAG */.Es}${summary}\n${lib_commenter/* SHORT_SUMMARY_END_TAG */.Nz}`,
         complete && published ? job.completionMarker : job.previousCommitsBlock
     ]

@@ -41,6 +41,9 @@ with:
    only the finding is posted. Fixes are not compiled or tested, so read them first.
 7. Up to 10 new findings are published, even when some files could not be reviewed.
    In that case the job fails and the comment lists the missing files.
+8. Earlier deep-review comments are marked outdated, and their threads resolved, when the
+   cited line is gone and this run reviewed the file without reporting the same rule in it.
+   Threads with a reply are left alone. A token that may not resolve threads only marks them.
 
 `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` (first match, from the base branch) is given to
 the reviewer as project guidelines.

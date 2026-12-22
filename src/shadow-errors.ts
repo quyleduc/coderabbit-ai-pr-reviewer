@@ -1,3 +1,17 @@
+/** A run that reviewed nothing must not look like a passed review. */
+export function shadowOutcome(result: {
+  status: string
+  filesReviewed: number
+  incompleteReasons: readonly string[]
+}): 'ok' | 'warning' | 'failed' {
+  if (result.status === 'complete') return 'ok'
+  // Nothing to review, or a newer push already started its own run.
+  const harmless = result.incompleteReasons.every(
+    reason => reason === 'no_eligible_files' || reason === 'stale_pr'
+  )
+  return result.filesReviewed > 0 || harmless ? 'warning' : 'failed'
+}
+
 /**
  * Map internal shadow-evaluation failures to bounded public diagnostics.
  * Never return provider, PR, patch, or exception text.
