@@ -1,0 +1,75 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {enclosingBlock, findSymbol, parsePatch, relatedCode, renderChangedFile, ShownCode} from '../src/deep-context.ts'
+
+const snapshot = entries => ({files: new Map(Object.entries(entries)), omitted: new Set()})
+const filler = Array.from({length: 150}, (_, i) => `int unused_${i};`).join('\n')
+
+test('a patch is rendered as one numbered listing with its whole function', () => {
+  const body = `${filler}\n\n/* Must hold the lock. */\nint take(int *q, int n)\n{\n  int a = 0;\n  int b = 1;\n  int c = 2;\n  int d = 3;\n  int e = 4;\n  return q[n];\n}\n\nint other(void)\n{\n  return 0;\n}\n`
+  const at = body.split('\n').indexOf('  return q[n];') + 1
+  const patch = `@@ -${at},1 +${at},1 @@\n-  return n > 0 ? q[n - 1] : 0;\n+  return q[n];`
+  const shown = new ShownCode()
+  const out = renderChangedFile({path: 'q.c', patch}, snapshot({'q.c': body}), shown, 10000)
+  assert.match(out, /Must hold the lock/)
+  assert.match(out, new RegExp(`-     {3}return n > 0 \\? q\\[n - 1\\] : 0;\n\\+${at}: {3}return q\\[n\\];`))
+  assert.doesNotMatch(out, /unused_100|int other/)
+  assert.equal(shown.has('q.c', at - 5), true)
+  assert.equal(shown.has('q.c', 10), false)
+  // Without spare budget only the hunk is shown.
+  assert.doesNotMatch(renderChangedFile({path: 'q.c', patch}, snapshot({'q.c': body}), new ShownCode(), 0), /lock/)
+})
+
+test('deletions, new files and mismatched snapshots keep every changed line', () => {
+  const parsed = parsePatch('@@ -3,2 +2,0 @@\n-gone();\n-also();\n\\ No newline at end of file')
+  assert.deepEqual([...parsed.removed], [[3, ['gone();', 'also();']]])
+  const repo = snapshot({'a.py': 'x = 1\ny = 2\n'})
+  const out = renderChangedFile({path: 'a.py', patch: '@@ -3,2 +2,0 @@\n-gone()\n-also()'}, repo, new ShownCode(), 1000)
+  assert.match(out, / 2: y = 2\n- {5}gone\(\)\n- {5}also\(\)$/)
+  const patch = '@@ -0,0 +1,9 @@\n' + '+z\n'.repeat(9)
+  assert.equal(renderChangedFile({path: 'a.py', patch}, repo, new ShownCode(), 1000), patch)
+})
+
+test('Python blocks follow indentation and stay inside the size limit', () => {
+  const method = ['    def small(self):', '        a = 1', '', '        return a']
+  const lines = ['class Big:', ...Array.from({length: 200}, (_, i) => `    x${i} = ${i}`), ...method, '    y = 1']
+  assert.deepEqual(enclosingBlock(lines, 205).to, 205)
+  const {from, to} = enclosingBlock(lines, 205)
+  assert.ok(from <= 202 && to - from < 120)
+})
+
+test('callers and definitions are collected once, without unrelated namesakes', () => {
+  const repo = snapshot({
+    'src/store.py': 'def read(key):\n    return lookup(key)\n',
+    'src/db.py': 'def lookup(key):\n    return None\n',
+    'src/app.py': 'from store import read\nvalue = read("a").strip()\n',
+    'src/serial.py': 'port.read()\n',
+    'src/db.cpp': 'int lookup(int key) {\n  return 1;\n}\n'
+  })
+  const shown = new ShownCode()
+  shown.add('src/store.py', {from: 1, to: 2})
+  const focus = [{path: 'src/store.py', lines: [2]}]
+  const out = relatedCode(repo, focus, shown, 10000)
+  assert.match(out, /src\/app\.py \(uses read\)[^]*read\("a"\)\.strip/)
+  assert.match(out, /src\/db\.py \(definition of lookup\)[^]*return None/)
+  assert.doesNotMatch(out, /serial|db\.cpp/)
+  assert.equal(relatedCode(repo, focus, shown, 10000), '')
+})
+
+test('C callers are found across files and calls are not taken for declarations', () => {
+  const repo = snapshot({
+    'ring.c': 'int last(const int *b, int n) {\n    return b[n - 1];\n}\n',
+    'ring.h': '/* n > 0 */\nint last(const int *b, int n);\n',
+    'app.c': 'int get(void) {\n    copy(dst, src);\n    return last(buf, 0);\n}\n'
+  })
+  const shown = new ShownCode()
+  shown.add('ring.c', {from: 1, to: 3})
+  assert.match(relatedCode(repo, [{path: 'ring.c', lines: [2]}], shown, 10000), /return last\(buf, 0\)/)
+  const symbol = findSymbol(repo, 'last', new ShownCode())
+  assert.match(symbol, /definition at ring\.c:1/)
+  assert.match(symbol, /declaration at ring\.h:2[^]*n > 0/)
+  assert.match(symbol, /1 uses:\napp\.c:3/)
+  assert.doesNotMatch(findSymbol(repo, 'copy', new ShownCode()), /declaration/)
+  assert.match(findSymbol(repo, 'last', shown), /already shown above/)
+  assert.throws(() => findSymbol(repo, 'a b', shown), /one identifier/)
+})

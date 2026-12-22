@@ -5,6 +5,7 @@
  *   GITHUB_TOKEN=... LLM_API_KEY=... LLM_BASE_URL=https://gateway/v1 LLM_MODEL=id \
  *     node --experimental-strip-types scripts/deep-review-dry-run.mjs owner/repo 12
  *
+ * PLAN=1 prints the size of the first requests and calls no model (no key needed).
  * Optional: LLM_PROVIDER (default openai-compatible), LLM_API_PROTOCOL (default auto),
  * LLM_MAX_OUTPUT_TOKENS (default 16000), LLM_CONTEXT_TOKENS (default 128000), REVIEW_LANGUAGE (default en-US).
  */
@@ -16,11 +17,11 @@ import {loadCompletePullRequestFiles} from '../src/pr-files.ts'
 
 const env = process.env
 const [repository = '', number = ''] = process.argv.slice(2)
-if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^[1-9]\d*$/.test(number) || !env.LLM_MODEL) {
+if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^[1-9]\d*$/.test(number) || !(env.LLM_MODEL || env.PLAN)) {
   console.error('Usage: LLM_MODEL=id [...] deep-review-dry-run.mjs owner/repo pr-number')
   process.exit(2)
 }
-const connection = resolveLlmConnection(
+const connection = env.PLAN ? null : resolveLlmConnection(
   env.LLM_PROVIDER || 'openai-compatible', env, env.LLM_BASE_URL || '', env.LLM_API_PROTOCOL || 'auto'
 )
 
@@ -54,6 +55,18 @@ const input = await collectDeepInput({
 })
 const maxOutputTokens = Number(env.LLM_MAX_OUTPUT_TOKENS) || 16000
 
+const planSession = (system, tools) => {
+  let chars = system.length + JSON.stringify(tools).length
+  return {
+    addUser: text => { chars += text.length },
+    addToolResults: () => {},
+    next: async () => {
+      console.error(`first request: about ${Math.round(chars / 3.5)} tokens; each extra turn resends it`)
+      return {stop: 'tools', usage: {input: 0, cachedInput: 0, output: 0},
+        calls: [{id: 'plan', name: 'submit_review', input: {summary: '', findings: []}}]}
+    }
+  }
+}
 console.error(`Reviewing ${input.files.length} files of ${repository}#${number}; nothing will be posted.`)
 let turns = 0
 const result = await runDeepReview({
@@ -64,6 +77,7 @@ const result = await runDeepReview({
   language: env.REVIEW_LANGUAGE || 'en-US',
   log: message => console.error(message),
   createSession: (system, tools) => {
+    if (env.PLAN) return planSession(system, tools)
     const session = createAgentSession({
       connection, model: env.LLM_MODEL, system, tools,
       maxOutputTokens, timeoutMs: 360000, retries: 2, rateLimitDelayMs: 20000,

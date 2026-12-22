@@ -70,13 +70,18 @@ for (const protocol of Object.keys(wire)) {
     assert.match(result.findings[0].message, /^\*\*HIGH \/ NULL_DEREF\*\*\n\n/)
     assert.match(result.findings[0].message, /`src\/config\.c:2`/)
     assert.doesNotMatch(result.findings[0].message, /@someone/)
-    assert.deepEqual(result.usage, {input: 45, cachedInput: 15, output: 9})
+    const {estimatedInput, ...usage} = result.usage
+    assert.deepEqual(usage, {input: 45, cachedInput: 15, output: 9, requests: 3})
+    assert.ok(estimatedInput > 300)
 
     const history = i => requests[i].body.messages ?? requests[i].body.input
     const second = history(1)
     const sent = JSON.stringify(second)
+    // The definition is in the first prompt, so reading it again is free.
+    assert.match(JSON.stringify(history(0)), /2: {3}return NULL;/)
     assert.match(sent, /src\/run\.c:2: return get_config/)
-    assert.match(sent, /2: {3}return NULL;/)
+    assert.match(sent, /requested lines are already shown above/)
+    assert.equal(sent.split('return NULL;').length, 2)
     // History is append-only and provider reasoning is replayed untouched.
     assert.deepEqual(second.slice(0, history(0).length), history(0))
     if (protocol === 'anthropic-messages') {
@@ -149,8 +154,9 @@ test('malformed arguments, unknown tools and paths outside the repo are errors, 
 })
 
 test('a model that never submits stops at the turn limit', async () => {
-  const {result, requests} = await run(P, Array.from({length: 40}, () => [['list_files', {}]]))
-  assert.equal(requests.length, 40)
+  const {result, requests} = await run(P, Array.from({length: 8}, () => [['list_files', {}]]))
+  assert.equal(requests.length, 8)
+  assert.match(JSON.stringify(requests[7].body.messages.slice(-2)), /Reading budget used up[^]*1 turns left/)
   assert.deepEqual(result.incomplete, ['src/run.c (turn_limit)'])
 })
 

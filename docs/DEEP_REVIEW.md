@@ -16,14 +16,19 @@ with:
 ## How it works
 
 1. The repository at the PR head is downloaded once and kept in memory.
-2. The model gets the diff and investigates with `read_file`, `read_base_file`,
-   `grep` and `list_files`. Files in one PR are reviewed together, up to 120,000
+2. Before any model call, a text search collects what a reviewer would look up first:
+   the whole functions around each change, callers of changed symbols, and definitions
+   of what the new code uses. Every agent turn resends the history, so this replaces
+   many expensive turns. The model can still ask for more with `find_symbol`,
+   `read_file`, `read_base_file`, `grep` and `list_files`, up to 8 turns; code it has
+   already seen is not sent again. Files in one PR are reviewed together, up to 120,000
    characters of diff per session (less for a small context window) and 6 sessions.
    Near the context limit the model has to stop reading and submit.
 3. Each finding needs an added line with exact evidence, a trigger, an impact, and
    matching quotes for any other file it cites. Mismatches go back to the model
    twice, then only the bad findings are dropped.
-4. A fresh session tries to disprove every finding. Rejected ones are not posted. If
+4. A fresh session gets the findings with their cited code and tries to disprove each
+   one, up to 4 turns. Rejected ones are not posted. If
    this step fails, findings are posted with a "Not independently verified" note.
 5. Up to 10 new findings are published, even when some files could not be reviewed.
    In that case the job fails and the comment lists the missing files.
@@ -36,6 +41,12 @@ the reviewer as project guidelines.
 The agent has no shell, network or write tool. PR code is never executed or written to
 disk. Search is literal, so no input can trigger a runaway regular expression. PRs can
 still try to mislead the model, so keep the same-repository condition in the workflow.
+
+## Cost
+
+`PLAN=1 node --experimental-strip-types scripts/deep-review-dry-run.mjs owner/repo N`
+prints the size of the first requests without calling a model. Each extra turn resends
+at least that much, at a lower price where the provider caches prompts.
 
 ## Limits
 

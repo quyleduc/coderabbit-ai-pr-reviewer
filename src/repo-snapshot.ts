@@ -126,7 +126,7 @@ export function sourceLines(text: string): string[] {
   return lines
 }
 
-const clip = (line: string): string =>
+export const clip = (line: string): string =>
   line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}…` : line
 
 export function renderLines(text: string, from = 1, to = Infinity): string {

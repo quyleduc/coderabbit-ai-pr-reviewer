@@ -5,9 +5,18 @@
  */
 import {createHash} from 'node:crypto'
 // eslint-disable-next-line import/extensions
-import type {AgentSession, TokenUsage, ToolSpec} from './agent-llm.ts'
+import type {AgentSession, ReviewUsage, ToolSpec} from './agent-llm.ts'
 // eslint-disable-next-line import/extensions
 import {runAgent, type SubmitCheck} from './agent-loop.ts'
+import {
+  enclosingBlock,
+  findSymbol,
+  parsePatch,
+  relatedCode,
+  renderChangedFile,
+  ShownCode
+  // eslint-disable-next-line import/extensions
+} from './deep-context.ts'
 import {
   addedSourceLines,
   sanitizeFindingMessage,
@@ -15,6 +24,7 @@ import {
   // eslint-disable-next-line import/extensions
 } from './review-protocol.ts'
 import {
+  clip,
   grep,
   listFiles,
   normalizeRepoPath,
@@ -29,8 +39,16 @@ import {canonicalizeRuleId, renderReviewRuleCatalog} from './rule-catalog.ts'
 const MAX_BATCH_CHARS = 120000
 const MAX_BATCHES = 6
 const MAX_FINDINGS_PER_BATCH = 50
-const REVIEW_TURNS = 40
-const VERIFY_TURNS = 30
+// The prompt already holds the usual lookups, so few turns are needed.
+const REVIEW_TURNS = 8
+const VERIFY_TURNS = 4
+const REVIEW_READ_CHARS = 90000
+const VERIFY_READ_CHARS = 30000
+const MAX_READ_LINES = 400
+const MAX_READ_CHARS = 30000
+/** Extra characters for whole functions, then for callers and definitions. */
+const EXPAND_CHARS = 40000
+const RELATED_CHARS = 30000
 
 export interface DeepFile {
   path: string
@@ -103,7 +121,7 @@ export interface DeepReviewResult {
   invalid: number
   reviewedFiles: string[]
   incomplete: string[]
-  usage: TokenUsage
+  usage: ReviewUsage
 }
 
 const text = (description: string): Record<string, unknown> => ({
@@ -156,9 +174,15 @@ const READ_TOOLS: ToolSpec[] = [
     )
   },
   {
+    name: 'find_symbol',
+    description:
+      'Show where an identifier is defined, with its code, and every line that uses it. Prefer this over grep plus read_file.',
+    inputSchema: object({name: text('One identifier')})
+  },
+  {
     name: 'grep',
     description:
-      'Find a literal string (not a regex) in all files at the PR head. Use it to find callers, definitions, tests and similar code.',
+      'Find a literal string (not a regex) in all files at the PR head. For text that is not an identifier.',
     inputSchema: object(
       {
         query: text('Exact, case-sensitive text on a single line'),
@@ -232,12 +256,13 @@ function reviewSystem(language: string): string {
 
 ${UNTRUSTED}
 
-Investigate before you judge. The diff alone is rarely enough:
-- Read the full functions around each change, not just the hunk.
-- For a changed signature, return value, constant, type or invariant, grep for every user and check that each still works.
-- For each called function that matters, read its definition: what can it return, throw, or require from its caller?
-- For removed or replaced code, compare with the base version and ask what behavior was lost.
+The prompt already contains the changed code inside its functions ("+" added, "-" removed, numbers are new-file lines), plus callers and definitions found by a text search. Work from that first:
+- For a changed signature, return value, constant, type or invariant, check that every user still works.
+- For each called function that matters: what can it return, throw, or require from its caller?
+- For removed or replaced code, ask what behavior was lost.
 - Check how changed files work together, and error paths, boundaries, concurrency and resource cleanup.
+
+Use tools only for a specific question the prompt leaves open. Each turn resends everything, so ask for all you need at once with several tool calls in one turn, do not re-read code you have, and submit as soon as you can decide. Many reviews need no tool call.
 
 Report only defects this PR introduces or exposes, that you can prove from code you have read. State a concrete trigger. Do not report style, naming, missing tests or comments, or guesses. If a caller or guard elsewhere already prevents the problem, it is not a defect. Several real findings, or none, are both good results.
 
@@ -254,7 +279,7 @@ function verifySystem(): string {
 
 ${UNTRUSTED}
 
-Try to disprove each finding. Read the cited code yourself, follow the callers, and look for a guard, type, contract or unreachable path that makes the trigger impossible. Compare with the base version when the claim is about changed behavior.
+Try to disprove each finding. The cited code, its callers and definitions are in the prompt; judge from them, and use tools only if something decisive is missing, with all calls in one turn. Look for a guard, type, contract or unreachable path that makes the trigger impossible. Compare with the base version when the claim is about changed behavior.
 
 Verdict "confirmed": you traced the trigger to the impact in the code. Verdict "rejected": the code contradicts it, the trigger cannot happen, the PR did not cause it, or it is only a style matter or a guess.
 
@@ -404,8 +429,29 @@ export function batchFiles(
 
 function reviewPrompt(
   input: DeepReviewInput,
-  batch: readonly DeepFile[]
+  batch: readonly DeepFile[],
+  shown: ShownCode
 ): string {
+  let spare = Math.min(EXPAND_CHARS, input.maxContextTokens / 2)
+  const changed = batch.map(file => {
+    const code = renderChangedFile(file, input.repo, shown, spare)
+    spare -= Math.max(0, code.length - file.patch.length)
+    return `### ${file.path}${
+      file.previousPath ? ` (renamed from ${file.previousPath})` : ''
+    }\n${code}`
+  })
+  const related = relatedCode(
+    input.repo,
+    batch.map(file => {
+      const patch = parsePatch(file.patch)
+      return {
+        path: file.path,
+        lines: [...new Set([...patch.added, ...patch.removed.keys()])]
+      }
+    }),
+    shown,
+    Math.min(RELATED_CHARS, input.maxContextTokens / 2)
+  )
   const inBatch = new Set(batch.map(file => file.path))
   const others = [
     ...input.files.map(file => file.path).filter(path => !inBatch.has(path)),
@@ -424,35 +470,114 @@ function reviewPrompt(
           .slice(0, 300)
           .join('\n')}`
       : '',
-    `## Diff to review (untrusted)\n${batch
-      .map(
-        file =>
-          `### ${file.path}${
-            file.previousPath ? ` (renamed from ${file.previousPath})` : ''
-          }\n${file.patch}`
-      )
-      .join('\n\n')}`
+    `## Changed code to review (untrusted)\n${changed.join('\n\n')}`,
+    related
+      ? `## Related code found by text search (untrusted, may be incomplete)\n${related}`
+      : ''
   ]
     .filter(part => part !== '')
     .join('\n\n')
 }
 
-function verifyPrompt(candidates: readonly Candidate[]): string {
-  return `## Findings to check\n${candidates
-    .map((item, index) =>
-      [
-        `### Finding ${index + 1}`,
-        `${item.path}:${item.line} (${item.severity}, ${item.ruleId})`,
-        `Added line: ${item.evidence}`,
-        `Problem: ${item.problem}`,
-        `Trigger: ${item.trigger}`,
-        `Impact: ${item.impact}`,
-        `Support: ${
-          item.support.map(at => `${at.path}:${at.line}`).join(', ') || 'none'
-        }`
-      ].join('\n')
-    )
-    .join('\n\n')}`
+function verifyPrompt(
+  candidates: readonly Candidate[],
+  input: DeepReviewInput,
+  shown: ShownCode
+): string {
+  const cited = new Map<string, Set<number>>()
+  for (const item of candidates) {
+    for (const at of [item, ...item.support]) {
+      cited.set(at.path, (cited.get(at.path) ?? new Set()).add(at.line))
+    }
+  }
+  const patches = new Map(input.files.map(file => [file.path, file.patch]))
+  const code = [...cited].map(([path, lines]) => {
+    const source = sourceLines(input.repo.files.get(path) ?? '')
+    const patch = parsePatch(patches.get(path) ?? '')
+    const rows: string[] = []
+    for (const line of [...lines].sort((a, b) => a - b)) {
+      const block = enclosingBlock(source, line)
+      for (const part of shown.unseen(path, block)) {
+        for (let at = part.from; at <= part.to; at++) {
+          for (const old of patch.removed.get(at) ?? []) {
+            rows.push(`-     ${clip(old)}`)
+          }
+          rows.push(
+            `${patch.added.has(at) ? '+' : ' '}${at}: ${clip(source[at - 1])}`
+          )
+        }
+        rows.push('...')
+      }
+      shown.add(path, block)
+    }
+    return `### ${path}\n${rows.join('\n')}`
+  })
+  const related = relatedCode(
+    input.repo,
+    [...cited].map(([path, lines]) => ({path, lines: [...lines]})),
+    shown,
+    RELATED_CHARS / 2
+  )
+  return [
+    `## Findings to check\n${candidates
+      .map((item, index) =>
+        [
+          `### Finding ${index + 1}`,
+          `${item.path}:${item.line} (${item.severity}, ${item.ruleId})`,
+          `Added line: ${item.evidence}`,
+          `Problem: ${item.problem}`,
+          `Trigger: ${item.trigger}`,
+          `Impact: ${item.impact}`,
+          `Support: ${
+            item.support.map(at => `${at.path}:${at.line}`).join(', ') || 'none'
+          }`
+        ].join('\n')
+      )
+      .join('\n\n')}`,
+    `## Cited code (untrusted; "+" added, "-" removed by the PR)\n${code.join(
+      '\n\n'
+    )}`,
+    related
+      ? `## Related code found by text search (untrusted, may be incomplete)\n${related}`
+      : ''
+  ]
+    .filter(part => part !== '')
+    .join('\n\n')
+}
+
+/** Lines already in the conversation are named, not sent again. */
+function readUnseen(
+  path: string,
+  content: string,
+  from: number,
+  to: number,
+  shown: ShownCode
+): string {
+  const lines = sourceLines(content)
+  const start = Math.max(1, Math.floor(from))
+  if (start > lines.length) return `File has only ${lines.length} lines.`
+  const end = Math.min(lines.length, Math.floor(to), start + MAX_READ_LINES - 1)
+  const rows: string[] = []
+  let chars = 0
+  let skipped = 0
+  let line = start
+  for (; line <= end; line++) {
+    if (shown.has(path, line)) {
+      skipped++
+      continue
+    }
+    const row = `${line}: ${clip(lines[line - 1])}`
+    if (chars + row.length > MAX_READ_CHARS) break
+    chars += row.length + 1
+    rows.push(row)
+  }
+  shown.add(path, {from: start, to: line - 1})
+  if (skipped > 0)
+    rows.push(`[${skipped} requested lines are already shown above]`)
+  if (line <= lines.length && line <= Math.floor(to)) {
+    rows.push(`[file has ${lines.length} lines; read on from ${line}]`)
+  }
+  return rows.join('\n')
 }
 
 export async function runDeepReview(
@@ -467,53 +592,59 @@ export async function runDeepReview(
     invalid: 0,
     reviewedFiles: [],
     incomplete: [],
-    usage: {input: 0, cachedInput: 0, output: 0}
+    usage: {input: 0, cachedInput: 0, output: 0, requests: 0, estimatedInput: 0}
   }
 
   const renamedFrom = new Map(
     input.files.map(file => [file.path, file.previousPath])
   )
-  const runTool = async (call: {
-    name: string
-    input: Record<string, unknown> | null
-  }): Promise<string> => {
-    const args = call.input ?? {}
-    const path = normalizeRepoPath(String(args.path ?? ''))
-    const from = Number(args.start_line ?? 1) || 1
-    const to = Number(args.end_line ?? Infinity) || Infinity
-    if (call.name === 'read_file') {
-      const content = repo.files.get(path)
-      if (content !== undefined) return renderLines(content, from, to)
-      throw new Error(
-        repo.omitted.has(path)
-          ? 'File is binary or too large to show.'
-          : 'No such file at the PR head.'
-      )
-    }
-    if (call.name === 'read_base_file') {
-      const content = path
-        ? await input.readBaseFile(renamedFrom.get(path) ?? path)
-        : null
-      if (content === null) {
-        throw new Error('File did not exist before this PR.')
+  const toolsFor =
+    (shown: ShownCode) =>
+    async (call: {
+      name: string
+      input: Record<string, unknown> | null
+    }): Promise<string> => {
+      const args = call.input ?? {}
+      const path = normalizeRepoPath(String(args.path ?? ''))
+      const from = Number(args.start_line ?? 1) || 1
+      const to = Number(args.end_line ?? Infinity) || Infinity
+      if (call.name === 'read_file') {
+        const content = repo.files.get(path)
+        if (content !== undefined)
+          return readUnseen(path, content, from, to, shown)
+        throw new Error(
+          repo.omitted.has(path)
+            ? 'File is binary or too large to show.'
+            : 'No such file at the PR head.'
+        )
       }
-      return renderLines(content, from, to)
-    }
-    if (call.name === 'grep') {
-      const query = args.query
-      if (
-        typeof query !== 'string' ||
-        query.trim().length < 2 ||
-        query.length > 200 ||
-        query.includes('\n')
-      ) {
-        throw new Error('query must be 2-200 characters on one line')
+      if (call.name === 'read_base_file') {
+        const content = path
+          ? await input.readBaseFile(renamedFrom.get(path) ?? path)
+          : null
+        if (content === null) {
+          throw new Error('File did not exist before this PR.')
+        }
+        return renderLines(content, from, to)
       }
-      return grep(repo, query, path, args.whole_word === true)
+      if (call.name === 'grep') {
+        const query = args.query
+        if (
+          typeof query !== 'string' ||
+          query.trim().length < 2 ||
+          query.length > 200 ||
+          query.includes('\n')
+        ) {
+          throw new Error('query must be 2-200 characters on one line')
+        }
+        return grep(repo, query, path, args.whole_word === true)
+      }
+      if (call.name === 'find_symbol') {
+        return findSymbol(repo, String(args.name ?? '').trim(), shown)
+      }
+      if (call.name === 'list_files') return listFiles(repo, path)
+      throw new Error('Unknown tool')
     }
-    if (call.name === 'list_files') return listFiles(repo, path)
-    throw new Error('Unknown tool')
-  }
 
   // About a third of the context, leaving the rest for investigation.
   const batchChars = Math.min(MAX_BATCH_CHARS, input.maxContextTokens)
@@ -578,18 +709,20 @@ export async function runDeepReview(
       for (const file of batch)
         result.incomplete.push(`${file.path} (${reason})`)
     }
+    const seen = new ShownCode()
     try {
       const outcome = await runAgent({
         session: input.createSession(reviewSystem(input.language), [
           ...READ_TOOLS,
           SUBMIT_REVIEW
         ]),
-        prompt: reviewPrompt(input, batch),
+        prompt: reviewPrompt(input, batch, seen),
         submitTool: SUBMIT_REVIEW.name,
         onSubmit,
-        runTool,
+        runTool: toolsFor(seen),
         limits: {
           maxTurns: REVIEW_TURNS,
+          maxReadChars: REVIEW_READ_CHARS,
           maxContextTokens: input.maxContextTokens
         },
         usage: result.usage
@@ -613,13 +746,14 @@ export async function runDeepReview(
     if (candidates.length === 0) continue
 
     let verdicts = new Map<number, string>()
+    const seenByVerifier = new ShownCode()
     try {
       const outcome = await runAgent({
         session: input.createSession(verifySystem(), [
           ...READ_TOOLS,
           SUBMIT_VERDICTS
         ]),
-        prompt: verifyPrompt(candidates),
+        prompt: verifyPrompt(candidates, input, seenByVerifier),
         submitTool: SUBMIT_VERDICTS.name,
         onSubmit: raw => {
           const parsed = new Map<number, string>()
@@ -642,9 +776,10 @@ export async function runDeepReview(
               }
             : {ok: true, value: parsed}
         },
-        runTool,
+        runTool: toolsFor(seenByVerifier),
         limits: {
           maxTurns: VERIFY_TURNS,
+          maxReadChars: VERIFY_READ_CHARS,
           maxContextTokens: input.maxContextTokens
         },
         usage: result.usage

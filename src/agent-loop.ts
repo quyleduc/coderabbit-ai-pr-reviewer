@@ -1,6 +1,6 @@
 import type {
   AgentSession,
-  TokenUsage,
+  ReviewUsage,
   ToolCall,
   ToolResult
   // eslint-disable-next-line import/extensions
@@ -10,6 +10,8 @@ export interface AgentLimits {
   maxTurns: number
   /** Context tokens after which the model must stop reading and submit. */
   maxContextTokens: number
+  /** Characters of tool output after which the model must submit. */
+  maxReadChars: number
 }
 
 export type SubmitCheck<T> =
@@ -26,7 +28,7 @@ export interface AgentTask<T> {
   // eslint-disable-next-line no-unused-vars
   runTool: (call: ToolCall) => Promise<string>
   limits: AgentLimits
-  usage: TokenUsage
+  usage: ReviewUsage
 }
 
 export type AgentOutcome<T> =
@@ -42,8 +44,17 @@ export async function runAgent<T>(
 ): Promise<AgentOutcome<T>> {
   const {session, limits, usage, submitTool} = task
   let context = task.prompt.length / CHARS_PER_TOKEN
+  let read = 0
+  // The last two turns are for submitting, or the whole session is wasted.
+  const full = (turn: number): boolean =>
+    turn >= limits.maxTurns - 1 ||
+    context >= limits.maxContextTokens ||
+    read >= limits.maxReadChars
   session.addUser(task.prompt)
   for (let turn = 1; turn <= limits.maxTurns; turn++) {
+    usage.requests++
+    // Some gateways report too little usage, so keep an independent estimate.
+    usage.estimatedInput += Math.round(context)
     const reply = await session.next()
     usage.input += reply.usage.input
     usage.cachedInput += reply.usage.cachedInput
@@ -73,7 +84,7 @@ export async function runAgent<T>(
         const check = task.onSubmit(call.input)
         if (check.ok) return {status: 'submitted', value: check.value}
         result.content = check.feedback
-      } else if (context >= limits.maxContextTokens) {
+      } else if (full(turn)) {
         result.content = `Reading budget used up. Call ${submitTool} now.`
       } else {
         try {
@@ -83,6 +94,7 @@ export async function runAgent<T>(
           result.content = error instanceof Error ? error.message : 'Failed'
         }
       }
+      read += result.content.length
       context += result.content.length / CHARS_PER_TOKEN
     }
     const left = limits.maxTurns - turn
@@ -90,8 +102,10 @@ export async function runAgent<T>(
       results,
       left <= 2
         ? `${left} turns left. Call ${submitTool} now.`
-        : context >= limits.maxContextTokens
+        : full(turn)
         ? `Reading budget used up. Call ${submitTool} now.`
+        : turn >= 2
+        ? `Call ${submitTool} next unless one specific open question remains.`
         : undefined
     )
   }

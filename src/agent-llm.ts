@@ -34,6 +34,12 @@ export interface TokenUsage {
   output: number
 }
 
+/** Running total for a whole review. */
+export interface ReviewUsage extends TokenUsage {
+  requests: number
+  estimatedInput: number
+}
+
 export interface AgentTurn {
   calls: ToolCall[]
   stop: 'tools' | 'end' | 'truncated' | 'refused'

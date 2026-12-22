@@ -74978,7 +74978,7 @@ __nccwpck_require__.r(__webpack_exports__);
 /* harmony import */ var _octokit__WEBPACK_IMPORTED_MODULE_5__ = __nccwpck_require__(7826);
 /* harmony import */ var _options__WEBPACK_IMPORTED_MODULE_6__ = __nccwpck_require__(1151);
 /* harmony import */ var _prompts__WEBPACK_IMPORTED_MODULE_7__ = __nccwpck_require__(9385);
-/* harmony import */ var _review__WEBPACK_IMPORTED_MODULE_8__ = __nccwpck_require__(2110);
+/* harmony import */ var _review__WEBPACK_IMPORTED_MODULE_8__ = __nccwpck_require__(8138);
 /* harmony import */ var _review_comment__WEBPACK_IMPORTED_MODULE_9__ = __nccwpck_require__(8444);
 
 
@@ -80147,7 +80147,7 @@ async function runStructuredReviewWithRepair(reviewPrompt, validate, chat, onRep
 
 /***/ }),
 
-/***/ 2110:
+/***/ 8138:
 /***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
 
 "use strict";
@@ -81070,8 +81070,16 @@ const CHARS_PER_TOKEN = 3;
 async function runAgent(task) {
     const { session, limits, usage, submitTool } = task;
     let context = task.prompt.length / CHARS_PER_TOKEN;
+    let read = 0;
+    // The last two turns are for submitting, or the whole session is wasted.
+    const full = (turn) => turn >= limits.maxTurns - 1 ||
+        context >= limits.maxContextTokens ||
+        read >= limits.maxReadChars;
     session.addUser(task.prompt);
     for (let turn = 1; turn <= limits.maxTurns; turn++) {
+        usage.requests++;
+        // Some gateways report too little usage, so keep an independent estimate.
+        usage.estimatedInput += Math.round(context);
         const reply = await session.next();
         usage.input += reply.usage.input;
         usage.cachedInput += reply.usage.cachedInput;
@@ -81103,7 +81111,7 @@ async function runAgent(task) {
                     return { status: 'submitted', value: check.value };
                 result.content = check.feedback;
             }
-            else if (context >= limits.maxContextTokens) {
+            else if (full(turn)) {
                 result.content = `Reading budget used up. Call ${submitTool} now.`;
             }
             else {
@@ -81115,16 +81123,486 @@ async function runAgent(task) {
                     result.content = error instanceof Error ? error.message : 'Failed';
                 }
             }
+            read += result.content.length;
             context += result.content.length / CHARS_PER_TOKEN;
         }
         const left = limits.maxTurns - turn;
         session.addToolResults(results, left <= 2
             ? `${left} turns left. Call ${submitTool} now.`
-            : context >= limits.maxContextTokens
+            : full(turn)
                 ? `Reading budget used up. Call ${submitTool} now.`
-                : undefined);
+                : turn >= 2
+                    ? `Call ${submitTool} next unless one specific open question remains.`
+                    : undefined);
     }
     return { status: 'incomplete', reason: 'turn_limit' };
+}
+
+;// CONCATENATED MODULE: ./lib/deep-context.js
+/**
+ * Collects the code a reviewer would look up first, without spending model
+ * turns on it. Every agent turn resends the whole history, so one lookup done
+ * here saves far more tokens than it adds to the first prompt.
+ *
+ * Purely textual heuristics: a miss costs one tool call, never a wrong fact.
+ */
+// eslint-disable-next-line import/extensions
+
+const MAX_BLOCK_LINES = 120;
+const SMALL_FILE_LINES = 120;
+const MAX_DEFINITION_LINES = 40;
+const MAX_CALLERS = 8;
+const MAX_SYMBOLS = 60;
+const CODE = /\.(?:c|h|cc|cpp|cxx|hh|hpp|ino|py|pyi|[cm]?[jt]sx?|go|rs|java|kt|cs|swift|rb|php|scala|lua|sh|vue|svelte)$/i;
+const C_LIKE = /\.(?:c|h|cc|cpp|cxx|hh|hpp|ino)$/i;
+const JS_LIKE = /\.(?:[cm]?[jt]sx?|vue|svelte)$/i;
+const TEST_PATH = /(?:^|[/_.-])(?:tests?|specs?|__tests__)(?:[/_.-]|$)/i;
+const KEYWORDS = new Set('if elif else for while switch case return sizeof catch except raise lambda with pass del global do new delete throw typeof await yield assert with not and or in is None True False null true false self this super print len str int float bool list dict set tuple range void char const static struct class def function import from include define string number boolean undefined size_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t printf memcpy memset strlen'.split(' '));
+const family = (path) => C_LIKE.test(path)
+    ? 'c'
+    : JS_LIKE.test(path)
+        ? 'js'
+        : path.slice(path.lastIndexOf('.') + 1).replace('pyi', 'py');
+const indent = (line) => line.length - line.replace(/^[ \t]+/, '').length;
+/** Lines that sit at the margin without starting or ending a block. */
+const isFiller = (line) => !line.trim() ||
+    /^\s*#\s*(?:if|ifdef|ifndef|else|elif|endif|pragma)\b/.test(line) ||
+    /^\w+:\s*$/.test(line);
+/** Last line of the block whose header is at `at` (1-based). */
+function blockEnd(lines, at) {
+    const base = indent(lines[at - 1]);
+    let end = at;
+    for (let i = at + 1; i <= lines.length; i++) {
+        const line = lines[i - 1];
+        if (isFiller(line))
+            continue;
+        if (indent(line) > base) {
+            end = i;
+            continue;
+        }
+        const start = line.trim();
+        if (/^[{)\]]/.test(start) && !/^[)\]][;,]?$/.test(start)) {
+            end = i;
+            continue;
+        }
+        return /^(?:[})\]]|end\b)/.test(start) ? i : end;
+    }
+    return end;
+}
+/** Includes a signature split over lines and the comment above it. */
+function blockStart(lines, at) {
+    let start = at;
+    while (start > 1 &&
+        at - start < 8 &&
+        lines[start - 2].trim() &&
+        !/^\s*[})\]]/.test(lines[start - 2]) &&
+        indent(lines[start - 2]) >= indent(lines[at - 1])) {
+        start--;
+    }
+    return start;
+}
+/** Headers around a line, innermost first. */
+function headersAround(lines, at) {
+    const headers = [];
+    let depth = isFiller(lines[at - 1] ?? '') ? Infinity : indent(lines[at - 1]);
+    for (let i = at - 1; i >= 1 && depth > 0; i--) {
+        const line = lines[i - 1];
+        if (isFiller(line) || indent(line) >= depth)
+            continue;
+        if (/^\s*[})\]]/.test(line) && !/[{(:]\s*$/.test(line))
+            continue;
+        depth = indent(line);
+        headers.push(i);
+    }
+    return headers;
+}
+/** The largest enclosing block that is still small enough to show whole. */
+function enclosingBlock(lines, at) {
+    let best;
+    for (const header of [at, ...headersAround(lines, at)]) {
+        if (header > lines.length)
+            continue;
+        const range = {
+            from: blockStart(lines, header),
+            to: blockEnd(lines, header)
+        };
+        if (range.to - range.from >= MAX_BLOCK_LINES)
+            break;
+        best = {
+            from: Math.min(best?.from ?? at, range.from),
+            to: Math.max(best?.to ?? at, range.to)
+        };
+    }
+    return best ?? { from: Math.max(1, at - 3), to: Math.min(lines.length, at + 3) };
+}
+function parsePatch(patch) {
+    const result = { added: new Set(), removed: new Map(), hunks: [] };
+    let line = 0;
+    for (const raw of patch.split('\n')) {
+        const header = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(raw);
+        if (header) {
+            const size = header[2] === undefined ? 1 : Number(header[2]);
+            // A pure deletion reports the line before it.
+            line = Number(header[1]) + (size === 0 ? 1 : 0);
+            result.hunks.push({ from: line, to: line + Math.max(size, 1) - 1 });
+        }
+        else if (result.hunks.length === 0 || raw.startsWith('\\')) {
+            continue;
+        }
+        else if (raw.startsWith('-')) {
+            const removed = result.removed.get(line) ?? [];
+            removed.push(raw.slice(1).replace(/\r$/, ''));
+            result.removed.set(line, removed);
+        }
+        else if (raw.startsWith('+')) {
+            result.added.add(line++);
+        }
+        else if (raw.startsWith(' ')) {
+            line++;
+        }
+    }
+    return result;
+}
+/** Remembers what one session has already seen, so nothing is sent twice. */
+class ShownCode {
+    shown = new Map();
+    has(path, line) {
+        return this.shown.get(path)?.has(line) ?? false;
+    }
+    add(path, range) {
+        const lines = this.shown.get(path) ?? new Set();
+        for (let line = range.from; line <= range.to; line++)
+            lines.add(line);
+        this.shown.set(path, lines);
+    }
+    /** Splits a range into the parts this session has not seen yet. */
+    unseen(path, range) {
+        const parts = [];
+        for (let line = range.from; line <= range.to; line++) {
+            if (this.has(path, line))
+                continue;
+            const last = parts[parts.length - 1];
+            if (last?.to === line - 1)
+                last.to = line;
+            else
+                parts.push({ from: line, to: line });
+        }
+        return parts;
+    }
+}
+function mergeRanges(ranges) {
+    const merged = [];
+    for (const range of [...ranges].sort((a, b) => a.from - b.from)) {
+        const last = merged[merged.length - 1];
+        if (last && range.from <= last.to + 3)
+            last.to = Math.max(last.to, range.to);
+        else
+            merged.push({ ...range });
+    }
+    return merged;
+}
+function renderChanged(lines, patch, ranges) {
+    const rows = [];
+    const removedAt = (line) => {
+        for (const text of patch.removed.get(line) ?? []) {
+            rows.push(`-     ${clip(text)}`);
+        }
+    };
+    for (const range of ranges) {
+        if (range.from > 1 || rows.length > 0)
+            rows.push('...');
+        for (let line = range.from; line <= range.to; line++) {
+            removedAt(line);
+            rows.push(`${patch.added.has(line) ? '+' : ' '}${line}: ${clip(lines[line - 1])}`);
+        }
+        if (range.to === lines.length)
+            removedAt(lines.length + 1);
+    }
+    return rows.join('\n');
+}
+/**
+ * Diff and surrounding code as one numbered listing. Falls back to the plain
+ * patch when the snapshot cannot be matched with it.
+ */
+function renderChangedFile(file, repo, shown, spare) {
+    const content = repo.files.get(file.path);
+    const patch = parsePatch(file.patch);
+    if (content === undefined || patch.hunks.length === 0)
+        return file.patch;
+    const lines = sourceLines(content);
+    if ([...patch.added].some(line => line > lines.length))
+        return file.patch;
+    const clamp = (range) => ({
+        from: Math.max(1, Math.min(range.from, lines.length)),
+        to: Math.min(range.to, lines.length)
+    });
+    const hunks = mergeRanges(patch.hunks.map(clamp));
+    const narrow = renderChanged(lines, patch, hunks);
+    let ranges = hunks;
+    let text = narrow;
+    if (CODE.test(file.path) && !TEST_PATH.test(file.path)) {
+        const changed = [...patch.added, ...patch.removed.keys()].filter(line => line <= lines.length);
+        const wide = lines.length <= SMALL_FILE_LINES
+            ? [{ from: 1, to: lines.length }]
+            : mergeRanges([
+                ...hunks,
+                ...changed.map(line => enclosingBlock(lines, line))
+            ]);
+        const expanded = renderChanged(lines, patch, wide);
+        if (expanded.length - narrow.length <= spare) {
+            ranges = wide;
+            text = expanded;
+        }
+    }
+    for (const range of ranges)
+        shown.add(file.path, range);
+    return text;
+}
+function classify(line, name, language) {
+    const keyword = new RegExp(`(?:^|\\s)(?:def|class|function\\*?|func(?:\\s*\\([^)]*\\))?|fn|interface|type|struct|enum|union|trait|const|let|var|val|#\\s*define)\\s+${name}\\b`);
+    const trimmed = line.trim();
+    if (keyword.test(line)) {
+        return /^(?:struct|class|enum|union)\s+\w+;$/.test(trimmed)
+            ? 'declaration'
+            : 'definition';
+    }
+    if (new RegExp(`^\\}\\s*${name}\\s*;`).test(trimmed))
+        return 'definition';
+    if (/^(?:return|else|if|while|for|switch|case|throw|await|new)\b/.test(trimmed))
+        return 'use';
+    // Type and name with a parameter list, as in C, Java or C#.
+    if (/^(?:c|java|cs|kt|swift|php|scala)$/.test(language) &&
+        new RegExp(`^\\s*[A-Za-z_][\\w:<>*&~\\s,]*[\\s*&:]${name}\\s*\\([^=]*$`).test(line) &&
+        /^[A-Za-z_~]/.test(trimmed) &&
+        indent(line) <= 4) {
+        return trimmed.endsWith(';') ? 'declaration' : 'definition';
+    }
+    // Method shorthand.
+    return language === 'js' &&
+        !KEYWORDS.has(name) &&
+        new RegExp(`^${name}\\s*\\([^)]*\\)\\s*(?::[^=]*)?\\{$`).test(trimmed)
+        ? 'definition'
+        : 'use';
+}
+/** One pass over the repository for all requested names. */
+function locate(repo, names, families) {
+    const found = new Map();
+    if (names.size === 0)
+        return found;
+    for (const [path, text] of repo.files) {
+        if (!CODE.test(path) || (families && !families.has(family(path))))
+            continue;
+        let present = false;
+        for (const name of names) {
+            if (text.includes(name)) {
+                present = true;
+                break;
+            }
+        }
+        if (!present)
+            continue;
+        for (const [index, line] of sourceLines(text).entries()) {
+            if (line.length > 500 || /^\s*(?:\/\/|\*|\/\*|#\s)/.test(line))
+                continue;
+            const seen = new Set();
+            for (const match of line.matchAll(/[A-Za-z_]\w*/g)) {
+                const name = match[0];
+                if (!names.has(name) || seen.has(name))
+                    continue;
+                seen.add(name);
+                const places = found.get(name) ?? [];
+                if (places.length < 400) {
+                    places.push({
+                        path,
+                        line: index + 1,
+                        kind: classify(line, name, family(path))
+                    });
+                }
+                found.set(name, places);
+            }
+        }
+    }
+    return found;
+}
+/** Name introduced by a header line, if it looks like one. */
+function definedName(line, language) {
+    for (const match of line.matchAll(/[A-Za-z_]\w{2,}/g)) {
+        if (!KEYWORDS.has(match[0]) &&
+            classify(line, match[0], language) === 'definition') {
+            return match[0];
+        }
+    }
+    return undefined;
+}
+function usedNames(line) {
+    const names = [];
+    const code = line.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+    if (/^\s*(?:\/\/|\*|\/\*|#\s)/.test(code))
+        return names;
+    for (const match of code.matchAll(/([A-Za-z_]\w{2,})(\s*\()?/g)) {
+        const [, name, call] = match;
+        if (KEYWORDS.has(name))
+            continue;
+        if (call || /^[A-Z]/.test(name))
+            names.push(name);
+    }
+    return names;
+}
+function numbered(lines, range) {
+    const rows = [];
+    for (let line = range.from; line <= range.to; line++) {
+        rows.push(` ${line}: ${clip(lines[line - 1])}`);
+    }
+    return rows.join('\n');
+}
+function definitionRange(lines, at) {
+    let head = at;
+    if (/^\s*\}/.test(lines[at - 1])) {
+        // typedef struct {...} name;
+        while (head > 1 && (head === at || indent(lines[head - 1]) > 0))
+            head--;
+    }
+    const from = blockStart(lines, head);
+    const to = head === at ? blockEnd(lines, at) : at;
+    return { from, to: Math.min(to, from + MAX_DEFINITION_LINES - 1) };
+}
+/**
+ * Names such as "read" or "run" exist in many modules. Outside C, where
+ * linking is global, a real user has to mention the defining module.
+ */
+function canReach(repo, user, modules) {
+    const content = repo.files.get(user) ?? '';
+    for (const path of modules) {
+        if (path === user || /^(?:c|java|cs|kt|go|swift)$/.test(family(path))) {
+            return true;
+        }
+        const file = path.slice(path.lastIndexOf('/') + 1).replace(/\.\w+$/, '');
+        const stem = /^(?:index|__init__|mod)$/.test(file)
+            ? path.split('/').slice(-2, -1)[0] ?? file
+            : file;
+        if (new RegExp(`\\b${stem.replace(/\W/g, '\\$&')}\\b`).test(content))
+            return true;
+    }
+    return false;
+}
+/** Definitions the given lines rely on, and callers of what they change. */
+function relatedCode(repo, focus, shown, budget) {
+    /** Name -> language families that use it. */
+    const used = new Map();
+    /** Changed symbol -> modules that define it. */
+    const changed = new Map();
+    const families = new Set();
+    const ordered = [...focus].sort((a, b) => Number(TEST_PATH.test(a.path)) - Number(TEST_PATH.test(b.path)));
+    for (const { path, lines: at } of ordered) {
+        const content = repo.files.get(path);
+        if (content === undefined || !CODE.test(path))
+            continue;
+        families.add(family(path));
+        const lines = sourceLines(content);
+        for (const line of at) {
+            if (line < 1 || line > lines.length)
+                continue;
+            for (const name of usedNames(lines[line - 1])) {
+                used.set(name, (used.get(name) ?? new Set()).add(family(path)));
+            }
+            if (TEST_PATH.test(path))
+                continue;
+            for (const header of [line, ...headersAround(lines, line)]) {
+                const name = definedName(lines[header - 1], family(path));
+                if (!name || name === 'main' || name.startsWith('__'))
+                    continue;
+                const known = changed.get(name);
+                if (known)
+                    known.add(path);
+                else if (changed.size < MAX_SYMBOLS)
+                    changed.set(name, new Set([path]));
+            }
+        }
+    }
+    const wanted = [...used.keys()].slice(0, MAX_SYMBOLS * 4);
+    const places = locate(repo, new Set([...changed.keys(), ...wanted]), families);
+    const parts = [];
+    let left = budget;
+    const push = (path, range, label) => {
+        const lines = sourceLines(repo.files.get(path) ?? '');
+        const text = shown
+            .unseen(path, {
+            from: Math.max(1, range.from),
+            to: Math.min(range.to, lines.length)
+        })
+            .map(part => numbered(lines, part))
+            .join('\n ...\n');
+        if (!text)
+            return true;
+        const block = `### ${path} (${label})\n${text}`;
+        if (block.length > left)
+            return false;
+        left -= block.length;
+        parts.push(block);
+        shown.add(path, range);
+        return true;
+    };
+    // Callers first: a broken caller is what a diff-only review misses.
+    for (const [name, modules] of changed) {
+        const callers = (places.get(name) ?? [])
+            .filter(place => place.kind === 'use' &&
+            !shown.has(place.path, place.line) &&
+            canReach(repo, place.path, modules))
+            .sort((a, b) => Number(TEST_PATH.test(a.path)) - Number(TEST_PATH.test(b.path)));
+        // A name used everywhere is a common word, not a contract to check.
+        if (callers.length > 20)
+            continue;
+        for (const place of callers.slice(0, MAX_CALLERS)) {
+            if (left < budget / 2)
+                break;
+            if (shown.has(place.path, place.line))
+                continue;
+            push(place.path, { from: place.line - 3, to: place.line + 3 }, `uses ${name}`);
+        }
+        if (callers.length > MAX_CALLERS) {
+            parts.push(`[${name}: ${callers.length - MAX_CALLERS} more uses, see find_symbol]`);
+        }
+    }
+    for (const name of wanted) {
+        const defined = (places.get(name) ?? []).filter(place => place.kind !== 'use' && used.get(name)?.has(family(place.path)));
+        if (defined.length === 0 || defined.length > 4)
+            continue;
+        for (const place of defined) {
+            push(place.path, definitionRange(sourceLines(repo.files.get(place.path) ?? ''), place.line), `${place.kind} of ${name}`);
+        }
+    }
+    return parts.join('\n\n');
+}
+/** Definition and uses of a symbol in one answer, instead of grep and reads. */
+function findSymbol(repo, name, shown) {
+    if (!/^[A-Za-z_]\w*$/.test(name)) {
+        throw new Error('name must be one identifier; use grep for other text');
+    }
+    const places = locate(repo, new Set([name])).get(name) ?? [];
+    if (places.length === 0)
+        return `No code uses ${name}; try grep.`;
+    const out = [];
+    const defined = places.filter(place => place.kind !== 'use');
+    for (const place of defined.slice(0, 4)) {
+        const lines = sourceLines(repo.files.get(place.path) ?? '');
+        const range = definitionRange(lines, place.line);
+        const parts = shown.unseen(place.path, range);
+        out.push(`${place.kind} at ${place.path}:${place.line}${parts.length === 0 ? ' (already shown above)' : ''}`);
+        for (const part of parts)
+            out.push(numbered(lines, part));
+        shown.add(place.path, range);
+    }
+    if (defined.length > 4)
+        out.push(`[${defined.length - 4} more definitions]`);
+    const uses = places.filter(place => place.kind === 'use');
+    out.push(`${uses.length} uses:`);
+    for (const place of uses.slice(0, 30)) {
+        const line = sourceLines(repo.files.get(place.path) ?? '')[place.line - 1];
+        out.push(`${place.path}:${place.line}: ${clip(line.trim())}`);
+    }
+    if (uses.length > 30)
+        out.push(`[${uses.length - 30} more uses]`);
+    return out.join('\n');
 }
 
 // EXTERNAL MODULE: ./lib/review-protocol.js
@@ -81142,13 +81620,22 @@ var rule_catalog = __nccwpck_require__(2948);
 
 
 
+
 // eslint-disable-next-line import/extensions
 
 const MAX_BATCH_CHARS = 120000;
 const MAX_BATCHES = 6;
 const MAX_FINDINGS_PER_BATCH = 50;
-const REVIEW_TURNS = 40;
-const VERIFY_TURNS = 30;
+// The prompt already holds the usual lookups, so few turns are needed.
+const REVIEW_TURNS = 8;
+const VERIFY_TURNS = 4;
+const REVIEW_READ_CHARS = 90000;
+const VERIFY_READ_CHARS = 30000;
+const deep_review_MAX_READ_LINES = 400;
+const MAX_READ_CHARS = 30000;
+/** Extra characters for whole functions, then for callers and definitions. */
+const EXPAND_CHARS = 40000;
+const RELATED_CHARS = 30000;
 const deep_review_text = (description) => ({
     type: 'string',
     description
@@ -81187,8 +81674,13 @@ const READ_TOOLS = [
         }, ['path'])
     },
     {
+        name: 'find_symbol',
+        description: 'Show where an identifier is defined, with its code, and every line that uses it. Prefer this over grep plus read_file.',
+        inputSchema: object({ name: deep_review_text('One identifier') })
+    },
+    {
         name: 'grep',
-        description: 'Find a literal string (not a regex) in all files at the PR head. Use it to find callers, definitions, tests and similar code.',
+        description: 'Find a literal string (not a regex) in all files at the PR head. For text that is not an identifier.',
         inputSchema: object({
             query: deep_review_text('Exact, case-sensitive text on a single line'),
             path: deep_review_text('Only search this file or directory'),
@@ -81252,12 +81744,13 @@ function reviewSystem(language) {
 
 ${UNTRUSTED}
 
-Investigate before you judge. The diff alone is rarely enough:
-- Read the full functions around each change, not just the hunk.
-- For a changed signature, return value, constant, type or invariant, grep for every user and check that each still works.
-- For each called function that matters, read its definition: what can it return, throw, or require from its caller?
-- For removed or replaced code, compare with the base version and ask what behavior was lost.
+The prompt already contains the changed code inside its functions ("+" added, "-" removed, numbers are new-file lines), plus callers and definitions found by a text search. Work from that first:
+- For a changed signature, return value, constant, type or invariant, check that every user still works.
+- For each called function that matters: what can it return, throw, or require from its caller?
+- For removed or replaced code, ask what behavior was lost.
 - Check how changed files work together, and error paths, boundaries, concurrency and resource cleanup.
+
+Use tools only for a specific question the prompt leaves open. Each turn resends everything, so ask for all you need at once with several tool calls in one turn, do not re-read code you have, and submit as soon as you can decide. Many reviews need no tool call.
 
 Report only defects this PR introduces or exposes, that you can prove from code you have read. State a concrete trigger. Do not report style, naming, missing tests or comments, or guesses. If a caller or guard elsewhere already prevents the problem, it is not a defect. Several real findings, or none, are both good results.
 
@@ -81273,7 +81766,7 @@ function verifySystem() {
 
 ${UNTRUSTED}
 
-Try to disprove each finding. Read the cited code yourself, follow the callers, and look for a guard, type, contract or unreachable path that makes the trigger impossible. Compare with the base version when the claim is about changed behavior.
+Try to disprove each finding. The cited code, its callers and definitions are in the prompt; judge from them, and use tools only if something decisive is missing, with all calls in one turn. Look for a guard, type, contract or unreachable path that makes the trigger impossible. Compare with the base version when the claim is about changed behavior.
 
 Verdict "confirmed": you traced the trigger to the impact in the code. Verdict "rejected": the code contradicts it, the trigger cannot happen, the PR did not cause it, or it is only a style matter or a guess.
 
@@ -81401,7 +81894,20 @@ function batchFiles(files, maxChars = MAX_BATCH_CHARS) {
     }
     return batches;
 }
-function reviewPrompt(input, batch) {
+function reviewPrompt(input, batch, shown) {
+    let spare = Math.min(EXPAND_CHARS, input.maxContextTokens / 2);
+    const changed = batch.map(file => {
+        const code = renderChangedFile(file, input.repo, shown, spare);
+        spare -= Math.max(0, code.length - file.patch.length);
+        return `### ${file.path}${file.previousPath ? ` (renamed from ${file.previousPath})` : ''}\n${code}`;
+    });
+    const related = relatedCode(input.repo, batch.map(file => {
+        const patch = parsePatch(file.patch);
+        return {
+            path: file.path,
+            lines: [...new Set([...patch.added, ...patch.removed.keys()])]
+        };
+    }), shown, Math.min(RELATED_CHARS, input.maxContextTokens / 2));
     const inBatch = new Set(batch.map(file => file.path));
     const others = [
         ...input.files.map(file => file.path).filter(path => !inBatch.has(path)),
@@ -81417,25 +81923,91 @@ function reviewPrompt(input, batch) {
                 .slice(0, 300)
                 .join('\n')}`
             : '',
-        `## Diff to review (untrusted)\n${batch
-            .map(file => `### ${file.path}${file.previousPath ? ` (renamed from ${file.previousPath})` : ''}\n${file.patch}`)
-            .join('\n\n')}`
+        `## Changed code to review (untrusted)\n${changed.join('\n\n')}`,
+        related
+            ? `## Related code found by text search (untrusted, may be incomplete)\n${related}`
+            : ''
     ]
         .filter(part => part !== '')
         .join('\n\n');
 }
-function verifyPrompt(candidates) {
-    return `## Findings to check\n${candidates
-        .map((item, index) => [
-        `### Finding ${index + 1}`,
-        `${item.path}:${item.line} (${item.severity}, ${item.ruleId})`,
-        `Added line: ${item.evidence}`,
-        `Problem: ${item.problem}`,
-        `Trigger: ${item.trigger}`,
-        `Impact: ${item.impact}`,
-        `Support: ${item.support.map(at => `${at.path}:${at.line}`).join(', ') || 'none'}`
-    ].join('\n'))
-        .join('\n\n')}`;
+function verifyPrompt(candidates, input, shown) {
+    const cited = new Map();
+    for (const item of candidates) {
+        for (const at of [item, ...item.support]) {
+            cited.set(at.path, (cited.get(at.path) ?? new Set()).add(at.line));
+        }
+    }
+    const patches = new Map(input.files.map(file => [file.path, file.patch]));
+    const code = [...cited].map(([path, lines]) => {
+        const source = sourceLines(input.repo.files.get(path) ?? '');
+        const patch = parsePatch(patches.get(path) ?? '');
+        const rows = [];
+        for (const line of [...lines].sort((a, b) => a - b)) {
+            const block = enclosingBlock(source, line);
+            for (const part of shown.unseen(path, block)) {
+                for (let at = part.from; at <= part.to; at++) {
+                    for (const old of patch.removed.get(at) ?? []) {
+                        rows.push(`-     ${clip(old)}`);
+                    }
+                    rows.push(`${patch.added.has(at) ? '+' : ' '}${at}: ${clip(source[at - 1])}`);
+                }
+                rows.push('...');
+            }
+            shown.add(path, block);
+        }
+        return `### ${path}\n${rows.join('\n')}`;
+    });
+    const related = relatedCode(input.repo, [...cited].map(([path, lines]) => ({ path, lines: [...lines] })), shown, RELATED_CHARS / 2);
+    return [
+        `## Findings to check\n${candidates
+            .map((item, index) => [
+            `### Finding ${index + 1}`,
+            `${item.path}:${item.line} (${item.severity}, ${item.ruleId})`,
+            `Added line: ${item.evidence}`,
+            `Problem: ${item.problem}`,
+            `Trigger: ${item.trigger}`,
+            `Impact: ${item.impact}`,
+            `Support: ${item.support.map(at => `${at.path}:${at.line}`).join(', ') || 'none'}`
+        ].join('\n'))
+            .join('\n\n')}`,
+        `## Cited code (untrusted; "+" added, "-" removed by the PR)\n${code.join('\n\n')}`,
+        related
+            ? `## Related code found by text search (untrusted, may be incomplete)\n${related}`
+            : ''
+    ]
+        .filter(part => part !== '')
+        .join('\n\n');
+}
+/** Lines already in the conversation are named, not sent again. */
+function readUnseen(path, content, from, to, shown) {
+    const lines = sourceLines(content);
+    const start = Math.max(1, Math.floor(from));
+    if (start > lines.length)
+        return `File has only ${lines.length} lines.`;
+    const end = Math.min(lines.length, Math.floor(to), start + deep_review_MAX_READ_LINES - 1);
+    const rows = [];
+    let chars = 0;
+    let skipped = 0;
+    let line = start;
+    for (; line <= end; line++) {
+        if (shown.has(path, line)) {
+            skipped++;
+            continue;
+        }
+        const row = `${line}: ${clip(lines[line - 1])}`;
+        if (chars + row.length > MAX_READ_CHARS)
+            break;
+        chars += row.length + 1;
+        rows.push(row);
+    }
+    shown.add(path, { from: start, to: line - 1 });
+    if (skipped > 0)
+        rows.push(`[${skipped} requested lines are already shown above]`);
+    if (line <= lines.length && line <= Math.floor(to)) {
+        rows.push(`[file has ${lines.length} lines; read on from ${line}]`);
+    }
+    return rows.join('\n');
 }
 async function runDeepReview(input) {
     const { repo } = input;
@@ -81447,10 +82019,10 @@ async function runDeepReview(input) {
         invalid: 0,
         reviewedFiles: [],
         incomplete: [],
-        usage: { input: 0, cachedInput: 0, output: 0 }
+        usage: { input: 0, cachedInput: 0, output: 0, requests: 0, estimatedInput: 0 }
     };
     const renamedFrom = new Map(input.files.map(file => [file.path, file.previousPath]));
-    const runTool = async (call) => {
+    const toolsFor = (shown) => async (call) => {
         const args = call.input ?? {};
         const path = normalizeRepoPath(String(args.path ?? ''));
         const from = Number(args.start_line ?? 1) || 1;
@@ -81458,7 +82030,7 @@ async function runDeepReview(input) {
         if (call.name === 'read_file') {
             const content = repo.files.get(path);
             if (content !== undefined)
-                return renderLines(content, from, to);
+                return readUnseen(path, content, from, to, shown);
             throw new Error(repo.omitted.has(path)
                 ? 'File is binary or too large to show.'
                 : 'No such file at the PR head.');
@@ -81481,6 +82053,9 @@ async function runDeepReview(input) {
                 throw new Error('query must be 2-200 characters on one line');
             }
             return grep(repo, query, path, args.whole_word === true);
+        }
+        if (call.name === 'find_symbol') {
+            return findSymbol(repo, String(args.name ?? '').trim(), shown);
         }
         if (call.name === 'list_files')
             return listFiles(repo, path);
@@ -81541,18 +82116,20 @@ async function runDeepReview(input) {
             for (const file of batch)
                 result.incomplete.push(`${file.path} (${reason})`);
         };
+        const seen = new ShownCode();
         try {
             const outcome = await runAgent({
                 session: input.createSession(reviewSystem(input.language), [
                     ...READ_TOOLS,
                     SUBMIT_REVIEW
                 ]),
-                prompt: reviewPrompt(input, batch),
+                prompt: reviewPrompt(input, batch, seen),
                 submitTool: SUBMIT_REVIEW.name,
                 onSubmit,
-                runTool,
+                runTool: toolsFor(seen),
                 limits: {
                     maxTurns: REVIEW_TURNS,
+                    maxReadChars: REVIEW_READ_CHARS,
                     maxContextTokens: input.maxContextTokens
                 },
                 usage: result.usage
@@ -81581,13 +82158,14 @@ async function runDeepReview(input) {
         if (candidates.length === 0)
             continue;
         let verdicts = new Map();
+        const seenByVerifier = new ShownCode();
         try {
             const outcome = await runAgent({
                 session: input.createSession(verifySystem(), [
                     ...READ_TOOLS,
                     SUBMIT_VERDICTS
                 ]),
-                prompt: verifyPrompt(candidates),
+                prompt: verifyPrompt(candidates, input, seenByVerifier),
                 submitTool: SUBMIT_VERDICTS.name,
                 onSubmit: raw => {
                     const parsed = new Map();
@@ -81608,9 +82186,10 @@ async function runDeepReview(input) {
                         }
                         : { ok: true, value: parsed };
                 },
-                runTool,
+                runTool: toolsFor(seenByVerifier),
                 limits: {
                     maxTurns: VERIFY_TURNS,
+                    maxReadChars: VERIFY_READ_CHARS,
                     maxContextTokens: input.maxContextTokens
                 },
                 usage: result.usage
@@ -81863,7 +82442,7 @@ const patchStartEndLine = (patch) => {
         newHunk: { startLine: newStart, endLine: newStart + newCount - 1 }
     };
 };
-const parsePatch = (patch) => {
+const diff_hunks_parsePatch = (patch) => {
     const hunkInfo = patchStartEndLine(patch);
     if (!hunkInfo)
         return null;
@@ -82808,7 +83387,7 @@ const codeReview = async (lightBot, heavyBot, options, prompts, contextProvider)
             const patchLines = patchStartEndLine(patch);
             if (patchLines == null)
                 continue;
-            const hunks = parsePatch(patch);
+            const hunks = diff_hunks_parsePatch(patch);
             if (hunks == null)
                 continue;
             const hunksStr = `
