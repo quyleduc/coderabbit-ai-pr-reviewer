@@ -144,11 +144,34 @@ inputs:
     required: false
     description: 'Disable release notes'
     default: 'false'
+  review_mode:
+    required: false
+    description:
+      "'fast' reviews diff hunks only. 'deep' lets the heavy model read and
+      search the whole repository (read-only) and verifies each finding; it
+      needs tool calling and uses many more tokens."
+    default: 'fast'
+  deep_max_output_tokens:
+    required: false
+    description: 'Output token limit per model turn in deep mode.'
+    default: '16000'
+  deep_context_tokens:
+    required: false
+    description:
+      'Context window of the heavy model in deep mode, at least 27000. The agent
+      stops reading and submits before it is full.'
+    default: '128000'
+  deep_passes:
+    required: false
+    description:
+      'Review passes in deep mode. 2 adds a separate pass over failure paths; 1
+      costs roughly half as much.'
+    default: '2'
   llm_provider:
     required: false
     description:
-      'Provider profile: openai, openrouter, freemodel, anthropic, gemini, or
-      openai-compatible. Set the matching API key secret in the environment.'
+      'Provider profile: openai, openrouter, freemodel, mistral, nvidia, anthropic,
+      gemini, or openai-compatible. Set the matching API key secret in the environment.'
     default: 'openai'
   llm_api_protocol:
     required: false

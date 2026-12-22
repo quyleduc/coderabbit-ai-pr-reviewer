@@ -1,0 +1,72 @@
+# Deep review mode
+
+`review_mode: 'deep'` replaces the hunk-only review with a small agent written in this
+repository. It adds no dependency and works with any provider that supports tool
+calling over **OpenAI Chat Completions**, **OpenAI Responses** or **Anthropic Messages**.
+
+```yaml
+with:
+  review_mode: 'deep'
+  llm_provider: 'openai-compatible' # or anthropic, openai, openrouter, freemodel, mistral, nvidia
+  llm_base_url: 'https://your-gateway.example.com/v1'
+  openai_heavy_model: 'your-model-id' # the only model deep mode uses
+  deep_context_tokens: '128000' # context window of that model
+```
+
+## How it works
+
+1. The repository at the PR head is downloaded once and kept in memory.
+2. Before any model call, a text search collects what a reviewer would look up first:
+   the whole functions around each change, callers of changed symbols, and definitions
+   of what the new code uses. Every agent turn resends the history, so this replaces
+   many expensive turns. The model can still ask for more with `find_symbol`,
+   `read_file`, `read_base_file`, `grep` and `list_files`, up to 8 turns; code it has
+   already seen is not sent again. Files in one PR are reviewed together, up to 120,000
+   characters of diff per session (less for a small context window) and 6 sessions.
+   Near the context limit the model has to stop reading and submit.
+3. A second session gets the same code but only asks what happens when devices, files,
+   parsers or other systems fail. The shared start of the prompt can be cached. Set
+   `deep_passes: '1'` to skip it.
+4. Each finding needs an added line with exact evidence, a trigger, an impact, and
+   matching quotes for any other file it cites. Mismatches go back to the model
+   twice, then only the bad findings are dropped.
+5. When all files are done, a fresh session gets all findings with their cited code and
+   tries to disprove each one, up to 4 turns. Rejected, repeated and low-confidence ones
+   are dropped. Minor ones, and ones nothing in the repository can set off, are only
+   listed in the summary. Code without a caller cannot be rated high. If
+   this step fails, findings are posted with a "Not independently verified" note.
+6. Up to 10 new findings are published, even when some files could not be reviewed.
+   In that case the job fails and the comment lists the missing files.
+
+`REVIEW.md`, `AGENTS.md` or `CLAUDE.md` (first match, from the base branch) is given to
+the reviewer as project guidelines.
+
+## Safety
+
+The agent has no shell, network or write tool. PR code is never executed or written to
+disk. Search is literal, so no input can trigger a runaway regular expression. PRs can
+still try to mislead the model, so keep the same-repository condition in the workflow.
+Logs carry counts only, never source lines or model text.
+
+## Cost
+
+`PLAN=1 node --experimental-strip-types scripts/deep-review-dry-run.mjs owner/repo N`
+prints the size of the first requests without calling a model. Each extra turn resends
+at least that much, at a lower price where the provider caches prompts.
+
+## Limits
+
+- A defect caused only by deleted lines has no added line to attach to. The model is
+  told to describe it in the summary.
+- `system_message` and `disable_release_notes` have no effect. With
+  `disable_review: true` the normal summary-only path runs instead of the agent.
+- `openai_concurrency_limit` applies, with at most 3 sessions at once.
+- A defect without a known rule is matched to earlier comments by its line alone, so that
+  new wording does not post it again on every push.
+- Long number tables (embedded fonts, images) are not sent to the model; the status lists them.
+- Files the tools cannot search (binary, over 1 MiB, or `export-ignore`) are named in
+  the tool output. Changed text files without a usable diff are listed as not reviewed
+  and make the job fail.
+- `path_filters` still applies. The defaults exclude YAML, JSON and TOML from review,
+  although the agent can read those files.
+- Accuracy on real pull requests has not been measured yet.

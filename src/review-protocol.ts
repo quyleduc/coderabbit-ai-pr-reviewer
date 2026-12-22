@@ -47,7 +47,7 @@ function parseJsonResponse(text: string): unknown {
   }
 }
 
-function addedSourceLines(diff: string): {
+export function addedSourceLines(diff: string): {
   texts: Map<number, string>
   counts: Map<string, number>
   hunks: number
@@ -137,10 +137,7 @@ export function sanitizeFindingMessage(raw: string): string {
   }
   const sanitized = out + sanitizeProseSegment(text.slice(proseStart))
   // Neutralize spoofed dedup markers even inside backticks/fences.
-  return sanitized.replace(
-    /coderabbit:published-/gi,
-    'coderabbit\u200b:published-'
-  )
+  return sanitized.replace(/coderabbit:(?=[a-z])/gi, 'coderabbit\u200b:')
 }
 
 /**

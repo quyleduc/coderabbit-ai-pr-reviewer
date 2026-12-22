@@ -17,6 +17,8 @@ embeddings, or provider-specific structured-output features.
 | `openai`            | `openai-responses`        | `https://api.openai.com/v1`                        | `OPENAI_API_KEY`                       |
 | `openrouter`        | `openai-responses`        | `https://openrouter.ai/api/v1`                     | `OPENROUTER_API_KEY`                   |
 | `freemodel`         | `openai-chat-completions` | `https://freemodel.in/v1`                          | `FREEMODEL_API_KEY` (or `LLM_API_KEY`) |
+| `mistral`           | `openai-chat-completions` | `https://api.mistral.ai/v1`                        | `MISTRAL_API_KEY`                      |
+| `nvidia`            | `openai-chat-completions` | `https://integrate.api.nvidia.com/v1`              | `NVIDIA_API_KEY`                       |
 | `anthropic`         | `anthropic-messages`      | `https://api.anthropic.com/v1`                     | `ANTHROPIC_API_KEY`                    |
 | `gemini`            | `gemini-generate-content` | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY`                       |
 | `openai-compatible` | `openai-chat-completions` | Must be configured                                 | `LLM_API_KEY`                          |
@@ -37,6 +39,39 @@ live workflows require an explicit model ID on every dispatch.
 The `openrouter` profile pins its API base URL to OpenRouter so its API key
 cannot be sent to an arbitrary custom host. Other base URL overrides must use
 HTTPS. Plain HTTP is accepted only for localhost development.
+
+## Mistral configuration
+
+```yaml
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+with:
+  llm_provider: mistral
+  openai_heavy_model: mistral-large-latest
+  openai_light_model: mistral-small-latest
+```
+
+The endpoint is fixed. Deep review sends a `prompt_cache_key`, so repeated history can
+be billed at the cached rate. API use needs prepaid credits or a paid plan.
+
+## NVIDIA NIM configuration
+
+```yaml
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+with:
+  llm_provider: nvidia
+  openai_heavy_model: nvidia/nemotron-3-ultra-550b-a55b
+  openai_light_model: nvidia/nemotron-3-ultra-550b-a55b
+```
+
+The endpoint is fixed. Model IDs are listed at
+<https://integrate.api.nvidia.com/v1/models>; deep review needs one that supports
+function calling. The free hosted API is a trial service: its terms limit it to
+testing and evaluation, not production, and say not to send confidential
+information. Read them before using it on private code.
 
 ## FreeModel configuration
 

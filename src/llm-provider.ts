@@ -11,6 +11,8 @@ export interface LlmEnvironment {
   FREEMODEL_API_KEY?: string
   ANTHROPIC_API_KEY?: string
   GEMINI_API_KEY?: string
+  MISTRAL_API_KEY?: string
+  NVIDIA_API_KEY?: string
   LLM_API_KEY?: string
   OPENAI_API_ORG?: string
 }
@@ -26,6 +28,8 @@ const defaultBaseUrls: Record<string, string> = {
   openai: 'https://api.openai.com/v1',
   openrouter: 'https://openrouter.ai/api/v1',
   freemodel: 'https://freemodel.in/v1',
+  mistral: 'https://api.mistral.ai/v1',
+  nvidia: 'https://integrate.api.nvidia.com/v1',
   anthropic: 'https://api.anthropic.com/v1',
   gemini: 'https://generativelanguage.googleapis.com/v1beta'
 }
@@ -34,6 +38,8 @@ const defaultProtocols: Record<string, LlmProtocol> = {
   openai: 'openai-responses',
   openrouter: 'openai-responses',
   freemodel: 'openai-chat-completions',
+  mistral: 'openai-chat-completions',
+  nvidia: 'openai-chat-completions',
   anthropic: 'anthropic-messages',
   gemini: 'gemini-generate-content',
   'openai-compatible': 'openai-chat-completions'
@@ -141,6 +147,8 @@ export function resolveLlmConnection(
     freemodel: 'FREEMODEL_API_KEY',
     anthropic: 'ANTHROPIC_API_KEY',
     gemini: 'GEMINI_API_KEY',
+    mistral: 'MISTRAL_API_KEY',
+    nvidia: 'NVIDIA_API_KEY',
     'openai-compatible': 'LLM_API_KEY'
   }
   const providerKey = environment[keyName[provider]]?.trim()
