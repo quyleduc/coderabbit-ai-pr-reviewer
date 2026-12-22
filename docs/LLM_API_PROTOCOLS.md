@@ -18,6 +18,7 @@ embeddings, or provider-specific structured-output features.
 | `openrouter`        | `openai-responses`        | `https://openrouter.ai/api/v1`                     | `OPENROUTER_API_KEY`                   |
 | `freemodel`         | `openai-chat-completions` | `https://freemodel.in/v1`                          | `FREEMODEL_API_KEY` (or `LLM_API_KEY`) |
 | `mistral`           | `openai-chat-completions` | `https://api.mistral.ai/v1`                        | `MISTRAL_API_KEY`                      |
+| `nvidia`            | `openai-chat-completions` | `https://integrate.api.nvidia.com/v1`              | `NVIDIA_API_KEY`                       |
 | `anthropic`         | `anthropic-messages`      | `https://api.anthropic.com/v1`                     | `ANTHROPIC_API_KEY`                    |
 | `gemini`            | `gemini-generate-content` | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY`                       |
 | `openai-compatible` | `openai-chat-completions` | Must be configured                                 | `LLM_API_KEY`                          |
@@ -53,6 +54,24 @@ with:
 
 The endpoint is fixed. Deep review sends a `prompt_cache_key`, so repeated history can
 be billed at the cached rate. API use needs prepaid credits or a paid plan.
+
+## NVIDIA NIM configuration
+
+```yaml
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+with:
+  llm_provider: nvidia
+  openai_heavy_model: moonshotai/kimi-k3.1-pro
+  openai_light_model: z-ai/glm-5.3-flash
+```
+
+The endpoint is fixed. Model IDs are listed at
+<https://integrate.api.nvidia.com/v1/models>; deep review needs one that supports
+function calling. The free hosted API is a trial service: its terms limit it to
+testing and evaluation, not production, and say not to send confidential
+information. Read them before using it on private code.
 
 ## FreeModel configuration
 

@@ -184,3 +184,12 @@ test('Mistral uses its own key and a fixed endpoint', () => {
   assert.throws(() => resolveLlmConnection('mistral', keys, 'https://other.example.com/v1'), /fixed endpoint/)
   assert.throws(() => resolveLlmConnection('mistral', {...env, LLM_API_KEY: 'x'}), /Missing mistral/)
 })
+
+test('NVIDIA NIM uses its own key and a fixed endpoint', () => {
+  const keys = {...env, NVIDIA_API_KEY: 'nvidia-secret'}
+  assert.deepEqual(resolveLlmConnection('nvidia', keys), {
+    apiKey: 'nvidia-secret', apiBaseUrl: 'https://integrate.api.nvidia.com/v1', protocol: 'openai-chat-completions'
+  })
+  assert.throws(() => resolveLlmConnection('nvidia', keys, 'https://other.example.com/v1'), /fixed endpoint/)
+  assert.throws(() => resolveLlmConnection('nvidia', {...env, LLM_API_KEY: 'x'}), /Missing nvidia/)
+})

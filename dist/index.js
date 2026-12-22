@@ -74852,6 +74852,7 @@ const defaultBaseUrls = {
     openrouter: 'https://openrouter.ai/api/v1',
     freemodel: 'https://freemodel.in/v1',
     mistral: 'https://api.mistral.ai/v1',
+    nvidia: 'https://integrate.api.nvidia.com/v1',
     anthropic: 'https://api.anthropic.com/v1',
     gemini: 'https://generativelanguage.googleapis.com/v1beta'
 };
@@ -74860,6 +74861,7 @@ const defaultProtocols = {
     openrouter: 'openai-responses',
     freemodel: 'openai-chat-completions',
     mistral: 'openai-chat-completions',
+    nvidia: 'openai-chat-completions',
     anthropic: 'anthropic-messages',
     gemini: 'gemini-generate-content',
     'openai-compatible': 'openai-chat-completions'
@@ -74944,6 +74946,7 @@ function resolveLlmConnection(provider, environment, baseUrl = '', requestedProt
         anthropic: 'ANTHROPIC_API_KEY',
         gemini: 'GEMINI_API_KEY',
         mistral: 'MISTRAL_API_KEY',
+        nvidia: 'NVIDIA_API_KEY',
         'openai-compatible': 'LLM_API_KEY'
     };
     const providerKey = environment[keyName[provider]]?.trim();

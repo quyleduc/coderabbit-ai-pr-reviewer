@@ -170,8 +170,8 @@ inputs:
   llm_provider:
     required: false
     description:
-      'Provider profile: openai, openrouter, freemodel, mistral, anthropic, gemini, or
-      openai-compatible. Set the matching API key secret in the environment.'
+      'Provider profile: openai, openrouter, freemodel, mistral, nvidia, anthropic,
+      gemini, or openai-compatible. Set the matching API key secret in the environment.'
     default: 'openai'
   llm_api_protocol:
     required: false
