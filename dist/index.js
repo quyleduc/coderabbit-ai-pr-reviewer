@@ -81029,6 +81029,19 @@ function hasHiddenChange(file, baseBlobs) {
         return false;
     return !BINARY_FILE.test(file.filename);
 }
+/**
+ * Long tables of numbers, such as embedded fonts and images. No model finds a
+ * defect by reading them, yet they can cost more than all the real code.
+ */
+function isDataTable(patch) {
+    const added = patch
+        .split('\n')
+        .filter(line => line.startsWith('+') && line.trim().length > 1);
+    // Two linear steps: a combined pattern could backtrack forever on a hostile
+    // line.
+    const data = added.filter(line => /^\+[-\d.eE\s{}()[\],;]+$/.test(line.replace(/0[xX][\da-fA-F]+/g, '0')));
+    return data.length >= 100 && data.length >= added.length * 0.9;
+}
 async function collectDeepInput(request) {
     const { reader, baseSha, headSha, maxFiles, warn } = request;
     const [archive, headBlobs, mergeBase] = await Promise.all([
@@ -81047,6 +81060,7 @@ async function collectDeepInput(request) {
     }
     const files = [];
     const noTextChange = [];
+    const dataTables = [];
     const incomplete = [];
     for (const file of request.selected) {
         if (typeof file.patch !== 'string' || !file.patch.trim()) {
@@ -81063,6 +81077,10 @@ async function collectDeepInput(request) {
         }
         catch {
             incomplete.push(`${file.filename} (truncated diff)`);
+            continue;
+        }
+        if (isDataTable(file.patch)) {
+            dataTables.push(file.filename);
             continue;
         }
         if (maxFiles > 0 && files.length >= maxFiles) {
@@ -81093,6 +81111,7 @@ async function collectDeepInput(request) {
     return {
         files,
         noTextChange,
+        dataTables,
         incomplete,
         repo: { files: parsed.files, omitted },
         guidelines,
@@ -82797,7 +82816,12 @@ async function deepReview(commenter, options, job) {
         title: job.title,
         description: job.description,
         files: input.files,
-        unreviewable: [...input.noTextChange, ...ignored, ...input.incomplete],
+        unreviewable: [
+            ...input.noTextChange,
+            ...input.dataTables,
+            ...ignored,
+            ...input.incomplete
+        ],
         repo: input.repo,
         readBaseFile: input.readBaseFile,
         guidelines: input.guidelines,
@@ -82849,6 +82873,7 @@ async function deepReview(commenter, options, job) {
         listSection('Files reviewed', result.reviewedFiles),
         listSection('Files not fully reviewed', incomplete),
         listSection('Files without a text change', input.noTextChange),
+        listSection('Number tables, not reviewed', input.dataTables),
         listSection('Files excluded by path_filters', ignored)
     ]
         .filter(part => part !== '')

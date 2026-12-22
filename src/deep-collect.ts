@@ -36,6 +36,8 @@ export type DeepSourceFile = PullRequestDiffFile & {
 export interface CollectedInput {
   files: DeepFile[]
   noTextChange: string[]
+  /** Generated number tables, not sent to the model. */
+  dataTables: string[]
   incomplete: string[]
   repo: RepoSnapshot
   guidelines: string
@@ -56,6 +58,22 @@ export function hasHiddenChange(
   const before = baseBlobs.get(file.previous_filename ?? file.filename)
   if (before !== undefined && before === file.sha) return false
   return !BINARY_FILE.test(file.filename)
+}
+
+/**
+ * Long tables of numbers, such as embedded fonts and images. No model finds a
+ * defect by reading them, yet they can cost more than all the real code.
+ */
+export function isDataTable(patch: string): boolean {
+  const added = patch
+    .split('\n')
+    .filter(line => line.startsWith('+') && line.trim().length > 1)
+  // Two linear steps: a combined pattern could backtrack forever on a hostile
+  // line.
+  const data = added.filter(line =>
+    /^\+[-\d.eE\s{}()[\],;]+$/.test(line.replace(/0[xX][\da-fA-F]+/g, '0'))
+  )
+  return data.length >= 100 && data.length >= added.length * 0.9
 }
 
 export async function collectDeepInput(request: {
@@ -84,6 +102,7 @@ export async function collectDeepInput(request: {
 
   const files: DeepFile[] = []
   const noTextChange: string[] = []
+  const dataTables: string[] = []
   const incomplete: string[] = []
   for (const file of request.selected) {
     if (typeof file.patch !== 'string' || !file.patch.trim()) {
@@ -98,6 +117,10 @@ export async function collectDeepInput(request: {
       verifyPullRequestPatch(file)
     } catch {
       incomplete.push(`${file.filename} (truncated diff)`)
+      continue
+    }
+    if (isDataTable(file.patch)) {
+      dataTables.push(file.filename)
       continue
     }
     if (maxFiles > 0 && files.length >= maxFiles) {
@@ -127,6 +150,7 @@ export async function collectDeepInput(request: {
   return {
     files,
     noTextChange,
+    dataTables,
     incomplete,
     repo: {files: parsed.files, omitted},
     guidelines,

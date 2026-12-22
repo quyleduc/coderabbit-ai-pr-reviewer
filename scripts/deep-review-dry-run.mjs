@@ -71,7 +71,7 @@ console.error(`Reviewing ${input.files.length} files of ${repository}#${number};
 let turns = 0
 const result = await runDeepReview({
   title: pr.title, description: pr.body ?? '', files: input.files,
-  unreviewable: [...input.noTextChange, ...input.incomplete], repo: input.repo,
+  unreviewable: [...input.noTextChange, ...input.dataTables, ...input.incomplete], repo: input.repo,
   readBaseFile: input.readBaseFile, guidelines: input.guidelines,
   maxContextTokens: (Number(env.LLM_CONTEXT_TOKENS) || 128000) - maxOutputTokens - 8000,
   passes: env.DEEP_PASSES === '1' ? 1 : 2,
@@ -98,6 +98,6 @@ for (const finding of result.findings) {
 }
 console.log('\n' + JSON.stringify({
   findings: result.findings.length, rejected: result.rejected, invalid: result.invalid,
-  reviewed: result.reviewedFiles.length, noTextChange: input.noTextChange,
+  reviewed: result.reviewedFiles.length, noTextChange: input.noTextChange, dataTables: input.dataTables,
   incomplete: [...input.incomplete, ...result.incomplete], turns, usage: result.usage
 }, null, 2))

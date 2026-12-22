@@ -58,6 +58,7 @@ at least that much, at a lower price where the provider caches prompts.
   told to describe it in the summary.
 - `system_message` and `disable_release_notes` have no effect. With
   `disable_review: true` the normal summary-only path runs instead of the agent.
+- Long number tables (embedded fonts, images) are not sent to the model; the status lists them.
 - Files the tools cannot search (binary, over 1 MiB, or `export-ignore`) are named in
   the tool output. Changed text files without a usable diff are listed as not reviewed
   and make the job fail.

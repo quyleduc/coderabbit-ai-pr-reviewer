@@ -122,7 +122,12 @@ export async function deepReview(
     title: job.title,
     description: job.description,
     files: input.files,
-    unreviewable: [...input.noTextChange, ...ignored, ...input.incomplete],
+    unreviewable: [
+      ...input.noTextChange,
+      ...input.dataTables,
+      ...ignored,
+      ...input.incomplete
+    ],
     repo: input.repo,
     readBaseFile: input.readBaseFile,
     guidelines: input.guidelines,
@@ -196,6 +201,7 @@ export async function deepReview(
     listSection('Files reviewed', result.reviewedFiles),
     listSection('Files not fully reviewed', incomplete),
     listSection('Files without a text change', input.noTextChange),
+    listSection('Number tables, not reviewed', input.dataTables),
     listSection('Files excluded by path_filters', ignored)
   ]
     .filter(part => part !== '')

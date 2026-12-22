@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {gzipSync} from 'node:zlib'
-import {collectDeepInput, hasHiddenChange} from '../src/deep-collect.ts'
+import {collectDeepInput, hasHiddenChange, isDataTable} from '../src/deep-collect.ts'
 import {listSection, plainText} from '../src/deep-text.ts'
 
 function tarball(entries) {
@@ -59,4 +59,15 @@ test('file names and model text cannot forge review state', () => {
   const many = listSection('Files', Array.from({length: 1500}, () => 'x'.repeat(300)))
   assert.match(many, /and 1450 more/)
   assert.ok(many.length < 12000)
+})
+
+test('long number tables are recognised, code and short tables are not', () => {
+  const rows = (row, n) => `@@ -0,0 +1,${n} @@\n` + Array.from({length: n}, () => `+${row}`).join('\n')
+  assert.equal(isDataTable('@@ -0,0 +1,2 @@\n+#pragma once\n+static const uint8_t k[] = {\n' + rows('  0xAB,0x0F, 12, -3.5e2,', 300)), true)
+  assert.equal(isDataTable(rows('  {0x003A,21,34,0,-33,21,12404},', 120)), true)
+  assert.equal(isDataTable(rows('  0xAB,0x0F,', 60)), false)
+  assert.equal(isDataTable(rows('  total += x[3];', 300)), false)
+  const started = Date.now()
+  isDataTable(rows('0xAB,'.repeat(2000) + 'g', 200))
+  assert.ok(Date.now() - started < 1000)
 })
