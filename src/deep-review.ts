@@ -12,6 +12,7 @@ import {
   enclosingBlock,
   findSymbol,
   hasCaller,
+  ignoredFailures,
   isRuntimeCode,
   parsePatch,
   relatedCode,
@@ -45,6 +46,7 @@ const MAX_FINDINGS_PER_BATCH = 50
 // The prompt already holds the usual lookups, so few turns are needed.
 const REVIEW_TURNS = 8
 const VERIFY_TURNS = 4
+const REVIEW_READ_TURNS = 3
 /** Below this the verifier itself says that a step was assumed. */
 const MIN_CONFIDENCE = 70
 const REVIEW_READ_CHARS = 90000
@@ -103,6 +105,7 @@ export interface DeepFinding {
 interface Verdict {
   confirmed: boolean
   confidence: number
+  duplicateOf: number
   severity: unknown
 }
 
@@ -278,6 +281,10 @@ const SUBMIT_VERDICTS: ToolSpec = {
         confidence: integer(
           '0-100: 90+ traced end to end in code, 70 very likely, 50 plausible but a step is assumed'
         ),
+        // eslint-disable-next-line camelcase
+        duplicate_of: integer(
+          'Number of an earlier finding that the same fix would solve, else 0'
+        ),
         reason: text('The code that decides it')
       })
     }
@@ -321,7 +328,7 @@ The prompt already contains the changed code inside its functions ("+" added, "-
 - For removed or replaced code, ask what behavior was lost.
 - Check how changed files work together, and error paths, boundaries, concurrency and resource cleanup.
 
-Use tools only for a specific question the prompt leaves open. Each turn resends everything, so ask for all you need at once with several tool calls in one turn, do not re-read code you have, and submit as soon as you can decide. Many reviews need no tool call.
+Use tools only for a specific question the prompt leaves open. Each turn resends everything and only 3 turns may read, so ask for all you need at once with several tool calls in one turn, do not re-read code you have, and submit as soon as you can decide. Many reviews need no tool call.
 
 Report only defects this PR introduces or exposes, that you can prove from code you have read. State a concrete trigger. Do not report style, naming, missing tests or comments, or guesses. If a caller or guard elsewhere already prevents the problem, it is not a defect. Several real findings, or none, are both good results. Report one root cause once.
 
@@ -407,7 +414,13 @@ function parseCandidate(
   if (!item) throw new Error('finding must be an object')
   const path = normalizeRepoPath(String(item.path ?? ''))
   const lines = added.get(path)
-  if (!lines) throw new Error(`"${path}" is not a changed file in this review`)
+  if (!lines) {
+    throw new Error(
+      repo.files.has(path)
+        ? `"${path}" is not changed here; use the added line that reaches the defect and put ${path}:${item.line} in support`
+        : `"${path}" is not a changed file in this review`
+    )
+  }
   // A right quote with a wrong number is repaired here; asking the model again
   // would resend the whole conversation.
   const line = locateQuote(
@@ -575,6 +588,7 @@ function reviewPrompt(
       : []
   const hints =
     focus === 'failure' ? inconsistentHandling(input.repo, shown) : []
+  const ignored = focus === 'behavior' ? ignoredFailures(input.repo, shown) : []
   return [
     input.guidelines
       ? `## Maintainer guidelines (from the base branch)\n${input.guidelines}`
@@ -606,6 +620,11 @@ function reviewPrompt(
       ? `Trace at least ${wantedChecks(
           batch
         )} different risky points and list them in checks.`
+      : '',
+    ignored.length > 0
+      ? `## Ignored failure results found by static search\nThese functions return false on failure and the calls below drop that answer. Answer each in checks: can the largest or smallest possible argument make it fail, and what does the user then see?\n${ignored.join(
+          '\n'
+        )}`
       : '',
     hints.length > 0
       ? `## Inconsistent error handling found by static search\nThe same operation is protected in one place and bare in another. Answer each in checks: what happens to the program when it fails here?\n${hints.join(
@@ -908,6 +927,7 @@ export async function runDeepReview(
           runTool: toolsFor(seen),
           limits: {
             maxTurns: REVIEW_TURNS,
+            maxReadTurns: REVIEW_READ_TURNS,
             maxReadChars: REVIEW_READ_CHARS,
             maxContextTokens: input.maxContextTokens
           },
@@ -981,6 +1001,7 @@ export async function runDeepReview(
               parsed.set(Number(entry.id), {
                 confirmed: entry.verdict === 'confirmed',
                 confidence: Number(entry.confidence ?? 100),
+                duplicateOf: Number(entry.duplicate_of ?? 0),
                 severity: entry.severity
               })
             }
@@ -1008,15 +1029,20 @@ export async function runDeepReview(
     } catch (error) {
       log(`Finding verification failed: ${(error as Error).message}`)
     }
+    const published = new Set<number>()
     for (const [index, item] of candidates.entries()) {
       const verdict = verdicts.get(index + 1)
+      // Only a finding that is itself published can stand in for this one.
       if (
         verdict &&
-        (!verdict.confirmed || verdict.confidence < MIN_CONFIDENCE)
+        (!verdict.confirmed ||
+          verdict.confidence < MIN_CONFIDENCE ||
+          published.has(verdict.duplicateOf))
       ) {
         result.rejected++
         continue
       }
+      published.add(index + 1)
       // The verifier may only lower a severity, never raise it.
       const judged =
         SEVERITIES.find(

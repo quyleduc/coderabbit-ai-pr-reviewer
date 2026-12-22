@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {enclosingBlock, findSymbol, hasCaller, parsePatch, relatedCode, renderChangedFile, ShownCode, inconsistentHandling} from '../src/deep-context.ts'
+import {enclosingBlock, findSymbol, hasCaller, parsePatch, relatedCode, renderChangedFile, ShownCode, inconsistentHandling, ignoredFailures} from '../src/deep-context.ts'
 
 const snapshot = entries => ({files: new Map(Object.entries(entries)), omitted: new Set()})
 const filler = Array.from({length: 150}, (_, i) => `int unused_${i};`).join('\n')
@@ -101,4 +101,19 @@ test('an operation guarded in one place and bare in another is reported with its
   assert.match(hints[0], /^s\.py:15: self\.hello\(\) {2}\[hello -> _send -> write is bare here, but write is inside try at line 18\]$/)
   assert.match(hints[1], /^b\.ts:2: parse\(a\) /)
   assert.deepEqual(inconsistentHandling(repo, new ShownCode()), [])
+})
+
+test('calls that drop a false result are listed with the failing line', () => {
+  const cpp = ['bool Grid::digit(int d) {', '  if (d > 9) return false;', '  return true;', '}', 'bool Grid::ready() { return true; }', 'void draw() {',
+    '  g.digit(p / 10); g->digit(p % 10);', '  if (g.digit(1)) go();', '  bool ok = digit(2);', '  ready();', '}']
+  const py = ['def save(x) -> bool:', '    return False', '', 'def run():', '    self.save(1)', '    return save(2)']
+  const repo = snapshot({'g.cpp': cpp.join('\n'), 'a.py': py.join('\n')})
+  const shown = new ShownCode()
+  shown.add('g.cpp', {from: 1, to: cpp.length})
+  shown.add('a.py', {from: 1, to: py.length})
+  assert.deepEqual(ignoredFailures(repo, shown), [
+    'digit() fails at g.cpp:2: if (d > 9) return false;\n  g.cpp:7: g.digit(p / 10); g->digit(p % 10);',
+    'save() fails at a.py:2: return False\n  a.py:5: self.save(1)'
+  ])
+  assert.deepEqual(ignoredFailures(repo, new ShownCode()), [])
 })

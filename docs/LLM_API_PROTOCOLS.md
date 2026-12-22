@@ -63,8 +63,8 @@ env:
   NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
 with:
   llm_provider: nvidia
-  openai_heavy_model: moonshotai/kimi-k3.1-pro
-  openai_light_model: z-ai/glm-5.3-flash
+  openai_heavy_model: nvidia/nemotron-3-ultra-550b-a55b
+  openai_light_model: nvidia/nemotron-3-ultra-550b-a55b
 ```
 
 The endpoint is fixed. Model IDs are listed at

@@ -719,3 +719,83 @@ export function inconsistentHandling(
   }
   return found
 }
+
+const BOOLEAN_FUNCTION = [
+  /\bbool\s+(?:\w+::)*(\w+)\s*\([^;]*\{/,
+  /\bdef\s+(\w+)\s*\(.*->\s*bool\s*:/,
+  /(?:\bfunction\s+|^\s*(?:(?:async|public|private|static|export)\s+)*)(\w+)\s*\(.*\)\s*:\s*boolean\s*\{/
+]
+
+/** Whether some call of `name` on this line is a statement of its own. */
+function dropsResult(line: string, name: string): boolean {
+  if (/^\s*(?:\/\/|#|\*)/.test(line)) return false
+  for (const match of line.matchAll(new RegExp(`\\b${name}\\s*\\(`, 'g'))) {
+    const at = match.index ?? 0
+    const before = line.slice(0, at).replace(/(?:[\w\])]+(?:\.|->|::))+$/, '')
+    if (!/(?:^|[;{}])\s*$/.test(before)) continue
+    let depth = 0
+    for (let end = at + match[0].length - 1; end < line.length; end++) {
+      if (line[end] === '(') depth++
+      else if (line[end] === ')' && --depth === 0) {
+        if (/^\s*(?:;|$)/.test(line.slice(end + 1))) return true
+        break
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Functions that report failure by returning false, and calls that drop that
+ * answer. Harmless when the failing input is impossible, which is the question
+ * the reviewer gets; easy to overlook otherwise, as nothing visibly fails.
+ */
+export function ignoredFailures(
+  repo: RepoSnapshot,
+  shown: ShownCode,
+  limit = 6
+): string[] {
+  const failing = new Map<string, string | null>()
+  for (const [path, content] of repo.files) {
+    if (!isRuntimeCode(path)) continue
+    const lines = sourceLines(content)
+    for (const [index, line] of lines.entries()) {
+      const name = BOOLEAN_FUNCTION.map(rule => rule.exec(line)?.[1]).find(
+        Boolean
+      )
+      if (!name) continue
+      const end = blockEnd(lines, index + 1)
+      const at = lines.findIndex(
+        (body, row) =>
+          row >= index && row < end && /\breturn\s+(?:false|False)\b/.test(body)
+      )
+      if (at < 0) continue
+      // Two functions of one name cannot be told apart by text.
+      failing.set(
+        name,
+        failing.has(name)
+          ? null
+          : `${path}:${at + 1}: ${clip(lines[at].trim())}`
+      )
+    }
+  }
+  const found: string[] = []
+  for (const [name, failure] of failing) {
+    if (failure === null) continue
+    const calls: string[] = []
+    for (const [path, content] of repo.files) {
+      if (!isRuntimeCode(path) || !shown.hasFile(path)) continue
+      for (const [index, line] of sourceLines(content).entries()) {
+        if (shown.has(path, index + 1) && dropsResult(line, name)) {
+          calls.push(`  ${path}:${index + 1}: ${clip(line.trim())}`)
+        }
+      }
+    }
+    if (calls.length === 0) continue
+    found.push(
+      `${name}() fails at ${failure}\n${calls.slice(0, 10).join('\n')}`
+    )
+    if (found.length >= limit) break
+  }
+  return found
+}

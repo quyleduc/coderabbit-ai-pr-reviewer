@@ -81109,8 +81109,10 @@ async function runAgent(task) {
     let context = task.prompt.length / CHARS_PER_TOKEN;
     let read = 0;
     let cutOff = false;
+    let readTurns = 0;
     // The last two turns are for submitting, or the whole session is wasted.
     const full = (turn) => turn >= limits.maxTurns - 1 ||
+        readTurns >= (limits.maxReadTurns ?? Infinity) ||
         context >= limits.maxContextTokens ||
         read >= limits.maxReadChars;
     session.addUser(task.prompt);
@@ -81143,6 +81145,8 @@ async function runAgent(task) {
             continue;
         }
         const results = [];
+        const mayRead = !full(turn);
+        let used = false;
         for (const call of reply.calls) {
             const result = { id: call.id, content: '', isError: true };
             results.push(result);
@@ -81155,11 +81159,14 @@ async function runAgent(task) {
                     return { status: 'submitted', value: check.value };
                 result.content = check.feedback;
             }
-            else if (full(turn)) {
+            else if (!mayRead ||
+                read >= limits.maxReadChars ||
+                context >= limits.maxContextTokens) {
                 result.content = `Reading budget used up. Call ${submitTool} now.`;
             }
             else {
                 try {
+                    used = true;
                     result.content = await task.runTool(call);
                     result.isError = false;
                 }
@@ -81170,6 +81177,8 @@ async function runAgent(task) {
             read += result.content.length;
             context += result.content.length / CHARS_PER_TOKEN;
         }
+        if (used)
+            readTurns++;
         const left = limits.maxTurns - turn;
         session.addToolResults(results, left <= 2
             ? `${left} turns left. Call ${submitTool} now.`
@@ -81804,6 +81813,80 @@ function inconsistentHandling(repo, shown, limit = 10) {
     }
     return found;
 }
+const BOOLEAN_FUNCTION = [
+    /\bbool\s+(?:\w+::)*(\w+)\s*\([^;]*\{/,
+    /\bdef\s+(\w+)\s*\(.*->\s*bool\s*:/,
+    /(?:\bfunction\s+|^\s*(?:(?:async|public|private|static|export)\s+)*)(\w+)\s*\(.*\)\s*:\s*boolean\s*\{/
+];
+/** Whether some call of `name` on this line is a statement of its own. */
+function dropsResult(line, name) {
+    if (/^\s*(?:\/\/|#|\*)/.test(line))
+        return false;
+    for (const match of line.matchAll(new RegExp(`\\b${name}\\s*\\(`, 'g'))) {
+        const at = match.index ?? 0;
+        const before = line.slice(0, at).replace(/(?:[\w\])]+(?:\.|->|::))+$/, '');
+        if (!/(?:^|[;{}])\s*$/.test(before))
+            continue;
+        let depth = 0;
+        for (let end = at + match[0].length - 1; end < line.length; end++) {
+            if (line[end] === '(')
+                depth++;
+            else if (line[end] === ')' && --depth === 0) {
+                if (/^\s*(?:;|$)/.test(line.slice(end + 1)))
+                    return true;
+                break;
+            }
+        }
+    }
+    return false;
+}
+/**
+ * Functions that report failure by returning false, and calls that drop that
+ * answer. Harmless when the failing input is impossible, which is the question
+ * the reviewer gets; easy to overlook otherwise, as nothing visibly fails.
+ */
+function ignoredFailures(repo, shown, limit = 6) {
+    const failing = new Map();
+    for (const [path, content] of repo.files) {
+        if (!isRuntimeCode(path))
+            continue;
+        const lines = sourceLines(content);
+        for (const [index, line] of lines.entries()) {
+            const name = BOOLEAN_FUNCTION.map(rule => rule.exec(line)?.[1]).find(Boolean);
+            if (!name)
+                continue;
+            const end = blockEnd(lines, index + 1);
+            const at = lines.findIndex((body, row) => row >= index && row < end && /\breturn\s+(?:false|False)\b/.test(body));
+            if (at < 0)
+                continue;
+            // Two functions of one name cannot be told apart by text.
+            failing.set(name, failing.has(name)
+                ? null
+                : `${path}:${at + 1}: ${clip(lines[at].trim())}`);
+        }
+    }
+    const found = [];
+    for (const [name, failure] of failing) {
+        if (failure === null)
+            continue;
+        const calls = [];
+        for (const [path, content] of repo.files) {
+            if (!isRuntimeCode(path) || !shown.hasFile(path))
+                continue;
+            for (const [index, line] of sourceLines(content).entries()) {
+                if (shown.has(path, index + 1) && dropsResult(line, name)) {
+                    calls.push(`  ${path}:${index + 1}: ${clip(line.trim())}`);
+                }
+            }
+        }
+        if (calls.length === 0)
+            continue;
+        found.push(`${name}() fails at ${failure}\n${calls.slice(0, 10).join('\n')}`);
+        if (found.length >= limit)
+            break;
+    }
+    return found;
+}
 
 // EXTERNAL MODULE: ./lib/review-protocol.js
 var review_protocol = __nccwpck_require__(9109);
@@ -81829,6 +81912,7 @@ const MAX_FINDINGS_PER_BATCH = 50;
 // The prompt already holds the usual lookups, so few turns are needed.
 const REVIEW_TURNS = 8;
 const VERIFY_TURNS = 4;
+const REVIEW_READ_TURNS = 3;
 /** Below this the verifier itself says that a step was assumed. */
 const MIN_CONFIDENCE = 70;
 const REVIEW_READ_CHARS = 90000;
@@ -81949,6 +82033,8 @@ const SUBMIT_VERDICTS = {
                 verdict: { type: 'string', enum: ['confirmed', 'rejected'] },
                 severity: { type: 'string', enum: ['high', 'medium', 'low'] },
                 confidence: integer('0-100: 90+ traced end to end in code, 70 very likely, 50 plausible but a step is assumed'),
+                // eslint-disable-next-line camelcase
+                duplicate_of: integer('Number of an earlier finding that the same fix would solve, else 0'),
                 reason: deep_review_text('The code that decides it')
             })
         }
@@ -81987,7 +82073,7 @@ The prompt already contains the changed code inside its functions ("+" added, "-
 - For removed or replaced code, ask what behavior was lost.
 - Check how changed files work together, and error paths, boundaries, concurrency and resource cleanup.
 
-Use tools only for a specific question the prompt leaves open. Each turn resends everything, so ask for all you need at once with several tool calls in one turn, do not re-read code you have, and submit as soon as you can decide. Many reviews need no tool call.
+Use tools only for a specific question the prompt leaves open. Each turn resends everything and only 3 turns may read, so ask for all you need at once with several tool calls in one turn, do not re-read code you have, and submit as soon as you can decide. Many reviews need no tool call.
 
 Report only defects this PR introduces or exposes, that you can prove from code you have read. State a concrete trigger. Do not report style, naming, missing tests or comments, or guesses. If a caller or guard elsewhere already prevents the problem, it is not a defect. Several real findings, or none, are both good results. Report one root cause once.
 
@@ -82057,8 +82143,11 @@ function parseCandidate(raw, added, repo) {
         throw new Error('finding must be an object');
     const path = normalizeRepoPath(String(item.path ?? ''));
     const lines = added.get(path);
-    if (!lines)
-        throw new Error(`"${path}" is not a changed file in this review`);
+    if (!lines) {
+        throw new Error(repo.files.has(path)
+            ? `"${path}" is not changed here; use the added line that reaches the defect and put ${path}:${item.line} in support`
+            : `"${path}" is not a changed file in this review`);
+    }
     // A right quote with a wrong number is repaired here; asking the model again
     // would resend the whole conversation.
     const line = locateQuote(Number(item.line), item.evidence, number => lines.texts.get(number), lines.texts.keys());
@@ -82185,6 +82274,7 @@ function reviewPrompt(input, batch, shown, focus) {
         ? batch.filter(file => !isRuntimeCode(file.path)).map(render)
         : [];
     const hints = focus === 'failure' ? inconsistentHandling(input.repo, shown) : [];
+    const ignored = focus === 'behavior' ? ignoredFailures(input.repo, shown) : [];
     return [
         input.guidelines
             ? `## Maintainer guidelines (from the base branch)\n${input.guidelines}`
@@ -82209,6 +82299,9 @@ function reviewPrompt(input, batch, shown, focus) {
         // model search until it runs out of output.
         focus === 'behavior'
             ? `Trace at least ${wantedChecks(batch)} different risky points and list them in checks.`
+            : '',
+        ignored.length > 0
+            ? `## Ignored failure results found by static search\nThese functions return false on failure and the calls below drop that answer. Answer each in checks: can the largest or smallest possible argument make it fail, and what does the user then see?\n${ignored.join('\n')}`
             : '',
         hints.length > 0
             ? `## Inconsistent error handling found by static search\nThe same operation is protected in one place and bare in another. Answer each in checks: what happens to the program when it fails here?\n${hints.join('\n')}`
@@ -82458,6 +82551,7 @@ async function runDeepReview(input) {
                     runTool: toolsFor(seen),
                     limits: {
                         maxTurns: REVIEW_TURNS,
+                        maxReadTurns: REVIEW_READ_TURNS,
                         maxReadChars: REVIEW_READ_CHARS,
                         maxContextTokens: input.maxContextTokens
                     },
@@ -82528,6 +82622,7 @@ async function runDeepReview(input) {
                             parsed.set(Number(entry.id), {
                                 confirmed: entry.verdict === 'confirmed',
                                 confidence: Number(entry.confidence ?? 100),
+                                duplicateOf: Number(entry.duplicate_of ?? 0),
                                 severity: entry.severity
                             });
                         }
@@ -82558,13 +82653,18 @@ async function runDeepReview(input) {
         catch (error) {
             log(`Finding verification failed: ${error.message}`);
         }
+        const published = new Set();
         for (const [index, item] of candidates.entries()) {
             const verdict = verdicts.get(index + 1);
+            // Only a finding that is itself published can stand in for this one.
             if (verdict &&
-                (!verdict.confirmed || verdict.confidence < MIN_CONFIDENCE)) {
+                (!verdict.confirmed ||
+                    verdict.confidence < MIN_CONFIDENCE ||
+                    published.has(verdict.duplicateOf))) {
                 result.rejected++;
                 continue;
             }
+            published.add(index + 1);
             // The verifier may only lower a severity, never raise it.
             const judged = SEVERITIES.find(level => level === verdict?.severity || level === item.severity) ?? item.severity;
             // Models overrate code that nothing calls; that much can be checked.

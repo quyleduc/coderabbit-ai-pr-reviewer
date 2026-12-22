@@ -8,6 +8,8 @@ import type {
 
 export interface AgentLimits {
   maxTurns: number
+  /** Turns in which tools may be used; one turn may hold many calls. */
+  maxReadTurns?: number
   /** Context tokens after which the model must stop reading and submit. */
   maxContextTokens: number
   /** Characters of tool output after which the model must submit. */
@@ -46,9 +48,11 @@ export async function runAgent<T>(
   let context = task.prompt.length / CHARS_PER_TOKEN
   let read = 0
   let cutOff = false
+  let readTurns = 0
   // The last two turns are for submitting, or the whole session is wasted.
   const full = (turn: number): boolean =>
     turn >= limits.maxTurns - 1 ||
+    readTurns >= (limits.maxReadTurns ?? Infinity) ||
     context >= limits.maxContextTokens ||
     read >= limits.maxReadChars
   session.addUser(task.prompt)
@@ -83,6 +87,8 @@ export async function runAgent<T>(
     }
 
     const results: ToolResult[] = []
+    const mayRead = !full(turn)
+    let used = false
     for (const call of reply.calls) {
       const result: ToolResult = {id: call.id, content: '', isError: true}
       results.push(result)
@@ -92,10 +98,15 @@ export async function runAgent<T>(
         const check = task.onSubmit(call.input)
         if (check.ok) return {status: 'submitted', value: check.value}
         result.content = check.feedback
-      } else if (full(turn)) {
+      } else if (
+        !mayRead ||
+        read >= limits.maxReadChars ||
+        context >= limits.maxContextTokens
+      ) {
         result.content = `Reading budget used up. Call ${submitTool} now.`
       } else {
         try {
+          used = true
           result.content = await task.runTool(call)
           result.isError = false
         } catch (error) {
@@ -105,6 +116,7 @@ export async function runAgent<T>(
       read += result.content.length
       context += result.content.length / CHARS_PER_TOKEN
     }
+    if (used) readTurns++
     const left = limits.maxTurns - turn
     session.addToolResults(
       results,

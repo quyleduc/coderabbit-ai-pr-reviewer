@@ -352,3 +352,21 @@ test('the second pass is skipped when the provider refuses the first', async () 
   const {result} = await run(P, [429], {passes: 2})
   assert.deepEqual(result.incomplete, ['src/run.c (model request failed)'])
 })
+
+test('a confirmed duplicate is dropped only if its original is published', async () => {
+  const other = {...finding, rule_id: 'LOGIC_ERROR'}
+  const judge = first => [['submit_verdicts', {verdicts: [{id: 1, verdict: first, confidence: 95, duplicate_of: 0}, {id: 2, verdict: 'confirmed', confidence: 95, duplicate_of: 1}]}]]
+  const both = await run(P, [[review([finding, other])], judge('confirmed')])
+  assert.equal(both.result.findings.length, 1)
+  const second = await run(P, [[review([finding, other])], judge('rejected')])
+  assert.match(second.result.findings[0].message, /LOGIC_ERROR/)
+})
+
+test('only three turns may read, however few calls each one has', async () => {
+  const read = [['list_files', {}]]
+  const {result, requests} = await run(P, [read, read, read, read, [review([])]])
+  const replies = requests[4].body.messages.filter(m => m.role === 'tool').map(m => m.content)
+  assert.match(replies[3], /Reading budget used up/)
+  assert.doesNotMatch(replies[2], /Reading budget/)
+  assert.deepEqual(result.incomplete, [])
+})
