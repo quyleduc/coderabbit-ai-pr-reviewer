@@ -74,6 +74,7 @@ const result = await runDeepReview({
   unreviewable: [...input.noTextChange, ...input.incomplete], repo: input.repo,
   readBaseFile: input.readBaseFile, guidelines: input.guidelines,
   maxContextTokens: (Number(env.LLM_CONTEXT_TOKENS) || 128000) - maxOutputTokens - 8000,
+  passes: env.DEEP_PASSES === '1' ? 1 : 2,
   language: env.REVIEW_LANGUAGE || 'en-US',
   log: message => console.error(message),
   createSession: (system, tools) => {

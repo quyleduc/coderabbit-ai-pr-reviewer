@@ -48,7 +48,7 @@ async function run(protocol, script, overrides = {}) {
   }
   const result = await runDeepReview({
     title: 't', description: 'd', files: [{path: 'src/run.c', patch}], unreviewable: [],
-    repo: {files, omitted: new Set()}, readBaseFile: async () => null, guidelines: '', language: 'vi', maxContextTokens: 100000,
+    repo: {files, omitted: new Set()}, readBaseFile: async () => null, guidelines: '', language: 'vi', maxContextTokens: 100000, passes: 1,
     createSession: (system, tools) => createAgentSession({
       connection: {apiKey: 'k', apiBaseUrl: 'https://llm.example.com/v1', protocol},
       model: 'm1', system, tools, maxOutputTokens: 1000, retries: 0, fetcher, delay: async () => {}
@@ -67,7 +67,7 @@ for (const protocol of Object.keys(wire)) {
     ])
     assert.equal(result.findings.length, 1)
     assert.equal(result.findings[0].verified, true)
-    assert.match(result.findings[0].message, /^\*\*HIGH \/ NULL_DEREF\*\*\n\n/)
+    assert.match(result.findings[0].message, /^\*\*MEDIUM \/ NULL_DEREF\*\*\n\n/)
     assert.match(result.findings[0].message, /`src\/config\.c:2`/)
     assert.doesNotMatch(result.findings[0].message, /@someone/)
     const {estimatedInput, ...usage} = result.usage
@@ -257,4 +257,41 @@ test('the verifier can lower a severity but not raise it, and the language is na
   assert.match(lowered.requests[0].body.messages[1].content, /in Vietnamese \(vi\), whatever language[^]*$/)
   const raised = await run(P, [[review([{...finding, severity: 'medium'}])], [judge('high')]])
   assert.equal(raised.result.findings[0].severity, 'medium')
+})
+
+test('two passes share a prompt prefix, merge findings and keep tests out of the failure pass', async () => {
+  const other = {...finding, rule_id: 'RESOURCE_LEAK', problem: 'Second pass defect'}
+  const testPatch = '@@ -0,0 +1 @@\n+only_in_test();'
+  const both = ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', confidence: 95}, {id: 2, verdict: 'confirmed', confidence: 40}]}]
+  const {result, requests} = await run(P, [[review()], [review([finding, other])], [both]], {
+    passes: 2, files: [{path: 'src/run.c', patch}, {path: 'tests/run_test.c', patch: testPatch}]
+  })
+  const [first, second, check] = requests.map(r => r.body.messages[1].content)
+  assert.match(first, /only_in_test/)
+  assert.doesNotMatch(second, /only_in_test/)
+  assert.match(second, /outside this code misbehaves/)
+  const shared = first.indexOf('## Changed tests')
+  assert.ok(shared > 300 && second.startsWith(first.slice(0, shared)))
+  assert.equal(requests[0].body.messages[0].content, requests[1].body.messages[0].content)
+  assert.equal(check.match(/### Finding/g).length, 2)
+  assert.equal(result.findings.length, 1)
+  assert.equal(result.rejected, 1)
+  assert.deepEqual(result.reviewedFiles, ['src/run.c', 'tests/run_test.c'])
+})
+
+test('a failed second pass keeps the first and is disclosed; documents need one pass', async () => {
+  const {result} = await run(P, [[review()], 500, [verdict('confirmed')]], {passes: 2})
+  assert.equal(result.findings.length, 1)
+  assert.deepEqual(result.incomplete, ['src/run.c (failure pass: model request failed)'])
+  const docs = await run(P, [[review([])]], {passes: 2, files: [{path: 'a.md', patch: '@@ -0,0 +1 @@\n+hi'}]})
+  assert.deepEqual(docs.result.incomplete, [])
+})
+
+test('code without a caller cannot be rated high', async () => {
+  const unused = await run(P, [[review()], [verdict('confirmed')]])
+  assert.equal(unused.result.findings[0].severity, 'medium')
+  assert.match(unused.result.findings[0].message, /No caller found/)
+  const repo = {files: new Map([...files, ['src/app.c', 'int go(void) {\n  return run();\n}\n']]), omitted: new Set()}
+  const used = await run(P, [[review()], [verdict('confirmed')]], {repo})
+  assert.equal(used.result.findings[0].severity, 'high')
 })

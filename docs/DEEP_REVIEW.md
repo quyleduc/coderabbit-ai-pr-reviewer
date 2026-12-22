@@ -24,13 +24,17 @@ with:
    already seen is not sent again. Files in one PR are reviewed together, up to 120,000
    characters of diff per session (less for a small context window) and 6 sessions.
    Near the context limit the model has to stop reading and submit.
-3. Each finding needs an added line with exact evidence, a trigger, an impact, and
+3. A second session gets the same code but only asks what happens when devices, files,
+   parsers or other systems fail. The shared start of the prompt can be cached. Set
+   `deep_passes: '1'` to skip it.
+4. Each finding needs an added line with exact evidence, a trigger, an impact, and
    matching quotes for any other file it cites. Mismatches go back to the model
    twice, then only the bad findings are dropped.
-4. A fresh session gets the findings with their cited code and tries to disprove each
-   one, up to 4 turns. Rejected ones are not posted. If
+5. A fresh session gets the findings with their cited code and tries to disprove each
+   one, up to 4 turns. Rejected and low-confidence ones are not posted, and
+   code without a caller cannot be rated high. If
    this step fails, findings are posted with a "Not independently verified" note.
-5. Up to 10 new findings are published, even when some files could not be reviewed.
+6. Up to 10 new findings are published, even when some files could not be reviewed.
    In that case the job fails and the comment lists the missing files.
 
 `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` (first match, from the base branch) is given to

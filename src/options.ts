@@ -41,6 +41,7 @@ export class Options {
   reviewMode: 'fast' | 'deep'
   deepMaxOutputTokens: number
   deepContextTokens: number
+  deepPasses: 1 | 2
 
   constructor(
     debug: boolean,
@@ -64,7 +65,8 @@ export class Options {
     llmProtocol = 'auto',
     reviewMode = 'fast',
     deepMaxOutputTokens = '16000',
-    deepContextTokens = '128000'
+    deepContextTokens = '128000',
+    deepPasses = '2'
   ) {
     this.reviewMode = reviewMode === 'deep' ? 'deep' : 'fast'
     this.deepMaxOutputTokens = parseIntWithFallback(
@@ -72,6 +74,7 @@ export class Options {
       16000,
       1024
     )
+    this.deepPasses = deepPasses.trim() === '1' ? 1 : 2
     this.deepContextTokens = parseIntWithFallback(
       deepContextTokens,
       128000,

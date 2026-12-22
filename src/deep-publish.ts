@@ -127,6 +127,7 @@ export async function deepReview(
     readBaseFile: input.readBaseFile,
     guidelines: input.guidelines,
     language: options.language,
+    passes: options.deepPasses,
     maxContextTokens: Math.max(
       8000,
       options.deepContextTokens - options.deepMaxOutputTokens - 8000

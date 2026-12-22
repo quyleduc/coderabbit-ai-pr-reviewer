@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {enclosingBlock, findSymbol, parsePatch, relatedCode, renderChangedFile, ShownCode} from '../src/deep-context.ts'
+import {enclosingBlock, findSymbol, hasCaller, parsePatch, relatedCode, renderChangedFile, ShownCode} from '../src/deep-context.ts'
 
 const snapshot = entries => ({files: new Map(Object.entries(entries)), omitted: new Set()})
 const filler = Array.from({length: 150}, (_, i) => `int unused_${i};`).join('\n')
@@ -72,4 +72,15 @@ test('C callers are found across files and calls are not taken for declarations'
   assert.doesNotMatch(findSymbol(repo, 'copy', new ShownCode()), /declaration/)
   assert.match(findSymbol(repo, 'last', shown), /already shown above/)
   assert.throws(() => findSymbol(repo, 'a b', shown), /one identifier/)
+})
+
+test('callers are judged only when a text search can tell', () => {
+  const repo = snapshot({
+    'a.py': 'def used():\n    return 1\n\ndef unused():\n    return used()\n\n@app.get("/")\ndef route():\n    return 2\n\ndef main():\n    return 3\n',
+    'tests/test_a.py': 'unused()\n'
+  })
+  assert.equal(hasCaller(repo, 'a.py', 2), true)
+  assert.equal(hasCaller(repo, 'a.py', 5), false)
+  assert.equal(hasCaller(repo, 'a.py', 9), undefined)
+  assert.equal(hasCaller(repo, 'a.py', 12), undefined)
 })

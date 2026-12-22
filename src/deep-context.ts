@@ -542,3 +542,40 @@ export function findSymbol(
   if (uses.length > 30) out.push(`[${uses.length - 30} more uses]`)
   return out.join('\n')
 }
+
+/** Source whose behavior matters at run time, unlike tests and documents. */
+export const isRuntimeCode = (path: string): boolean =>
+  CODE.test(path) && !TEST_PATH.test(path)
+
+const ENTRY_POINT =
+  /^(?:main|setup|loop|app_main|handler|default|test_\w+|__\w+__|\w*(?:ISR|_Handler|_IRQHandler))$/
+
+/**
+ * False only when the function around a line is plainly unused outside tests.
+ * Undefined when a text search cannot tell, such as for framework hooks.
+ */
+export function hasCaller(
+  repo: RepoSnapshot,
+  path: string,
+  at: number
+): boolean | undefined {
+  const content = repo.files.get(path)
+  if (content === undefined || !isRuntimeCode(path)) return undefined
+  const lines = sourceLines(content)
+  for (const header of [at, ...headersAround(lines, at)]) {
+    const text = lines[header - 1] ?? ''
+    const name = definedName(text, family(path))
+    if (!name || !new RegExp(`\\b${name}\\s*\\(`).test(text)) continue
+    if (
+      ENTRY_POINT.test(name) ||
+      /\b(?:export|override|virtual|public|extern)\b/.test(text) ||
+      /^\s*(?:@|#\[|\[)/.test(lines[header - 2] ?? '')
+    ) {
+      return undefined
+    }
+    return (locate(repo, new Set([name])).get(name) ?? []).some(
+      place => place.kind === 'use' && !TEST_PATH.test(place.path)
+    )
+  }
+  return undefined
+}

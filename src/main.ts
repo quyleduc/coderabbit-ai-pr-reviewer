@@ -70,7 +70,8 @@ async function run(): Promise<void> {
     getInput('llm_api_protocol'),
     reviewMode,
     getInput('deep_max_output_tokens'),
-    getInput('deep_context_tokens')
+    getInput('deep_context_tokens'),
+    getInput('deep_passes')
   )
 
   // print options

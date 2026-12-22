@@ -161,6 +161,12 @@ inputs:
       'Context window of the heavy model in deep mode. The agent stops reading
       and submits before it is full.'
     default: '128000'
+  deep_passes:
+    required: false
+    description:
+      'Review passes in deep mode. 2 adds a separate pass over failure paths; 1
+      costs roughly half as much.'
+    default: '2'
   llm_provider:
     required: false
     description:
