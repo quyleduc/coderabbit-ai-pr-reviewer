@@ -42,6 +42,7 @@ import {canonicalizeRuleId, renderReviewRuleCatalog} from './rule-catalog.ts'
 
 const MAX_BATCH_CHARS = 120000
 const MAX_BATCHES = 6
+const PARALLEL_BATCHES = 3
 const MAX_FINDINGS_PER_BATCH = 50
 // The prompt already holds the usual lookups, so few turns are needed.
 const REVIEW_TURNS = 8
@@ -754,21 +755,23 @@ function readUnseen(
   return rows.join('\n')
 }
 
+const emptyResult = (): DeepReviewResult => ({
+  summaries: [],
+  findings: [],
+  rejected: 0,
+  invalid: 0,
+  checks: [],
+  reviewedFiles: [],
+  incomplete: [],
+  usage: {input: 0, cachedInput: 0, output: 0, requests: 0, estimatedInput: 0}
+})
+
 export async function runDeepReview(
   input: DeepReviewInput
 ): Promise<DeepReviewResult> {
   const {repo} = input
   const log = input.log ?? (() => undefined)
-  const result: DeepReviewResult = {
-    summaries: [],
-    findings: [],
-    rejected: 0,
-    invalid: 0,
-    checks: [],
-    reviewedFiles: [],
-    incomplete: [],
-    usage: {input: 0, cachedInput: 0, output: 0, requests: 0, estimatedInput: 0}
-  }
+  const total = emptyResult()
 
   const renamedFrom = new Map(
     input.files.map(file => [file.path, file.previousPath])
@@ -825,17 +828,21 @@ export async function runDeepReview(
   const batchChars = Math.min(MAX_BATCH_CHARS, input.maxContextTokens)
   const fitting = input.files.filter(file => {
     if (file.path.length + file.patch.length <= batchChars) return true
-    result.incomplete.push(`${file.path} (diff too large)`)
+    total.incomplete.push(`${file.path} (diff too large)`)
     return false
   })
   const batches = batchFiles(fitting, batchChars)
   for (const file of batches.slice(MAX_BATCHES).flat()) {
-    result.incomplete.push(`${file.path} (PR too large)`)
+    total.incomplete.push(`${file.path} (PR too large)`)
   }
-  for (const batch of batches.slice(0, MAX_BATCHES)) {
-    const added = new Map(
-      batch.map(file => [file.path, addedSourceLines(file.patch)])
-    )
+  // All changed files: a session may prove a defect in another batch.
+  const added = new Map(
+    input.files.map(file => [file.path, addedSourceLines(file.patch)])
+  )
+  const reviewBatch = async (
+    batch: readonly DeepFile[]
+  ): Promise<DeepReviewResult> => {
+    const result = emptyResult()
     let corrections = 0
     let latest: Submission | undefined
     // Small models skip the investigation unless an empty one is refused.
@@ -978,7 +985,7 @@ export async function runDeepReview(
         if (!known) candidates.push(item)
       }
     }
-    if (candidates.length === 0) continue
+    if (candidates.length === 0) return result
 
     let verdicts = new Map<number, Verdict>()
     const seenByVerifier = new ShownCode()
@@ -1059,6 +1066,39 @@ export async function runDeepReview(
         )
       )
     }
+    return result
   }
-  return result
+
+  // Batches are independent, so large PRs need not wait for one after another.
+  const queue = [...batches.slice(0, MAX_BATCHES).entries()]
+  const done: DeepReviewResult[] = []
+  await Promise.all(
+    Array.from({length: PARALLEL_BATCHES}, async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) {
+        done[next[0]] = await reviewBatch(next[1])
+      }
+    })
+  )
+  for (const part of done) {
+    total.summaries.push(...part.summaries)
+    for (const finding of part.findings) {
+      // Two batches may reach the same defect through shared code.
+      const known = total.findings.some(
+        other =>
+          other.path === finding.path &&
+          other.startLine === finding.startLine &&
+          other.message.split('\n', 1)[0] === finding.message.split('\n', 1)[0]
+      )
+      if (!known) total.findings.push(finding)
+    }
+    total.rejected += part.rejected
+    total.invalid += part.invalid
+    total.checks.push(...part.checks)
+    total.reviewedFiles.push(...part.reviewedFiles)
+    total.incomplete.push(...part.incomplete)
+    for (const key of Object.keys(part.usage) as (keyof ReviewUsage)[]) {
+      total.usage[key] += part.usage[key]
+    }
+  }
+  return total
 }

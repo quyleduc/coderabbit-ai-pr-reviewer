@@ -81927,6 +81927,7 @@ var rule_catalog = __nccwpck_require__(2948);
 
 const MAX_BATCH_CHARS = 120000;
 const MAX_BATCHES = 6;
+const PARALLEL_BATCHES = 3;
 const MAX_FINDINGS_PER_BATCH = 50;
 // The prompt already holds the usual lookups, so few turns are needed.
 const REVIEW_TURNS = 8;
@@ -82420,19 +82421,20 @@ function readUnseen(path, content, from, to, shown) {
     }
     return rows.join('\n');
 }
+const emptyResult = () => ({
+    summaries: [],
+    findings: [],
+    rejected: 0,
+    invalid: 0,
+    checks: [],
+    reviewedFiles: [],
+    incomplete: [],
+    usage: { input: 0, cachedInput: 0, output: 0, requests: 0, estimatedInput: 0 }
+});
 async function runDeepReview(input) {
     const { repo } = input;
     const log = input.log ?? (() => undefined);
-    const result = {
-        summaries: [],
-        findings: [],
-        rejected: 0,
-        invalid: 0,
-        checks: [],
-        reviewedFiles: [],
-        incomplete: [],
-        usage: { input: 0, cachedInput: 0, output: 0, requests: 0, estimatedInput: 0 }
-    };
+    const total = emptyResult();
     const renamedFrom = new Map(input.files.map(file => [file.path, file.previousPath]));
     const toolsFor = (shown) => async (call) => {
         const args = call.input ?? {};
@@ -82478,15 +82480,17 @@ async function runDeepReview(input) {
     const fitting = input.files.filter(file => {
         if (file.path.length + file.patch.length <= batchChars)
             return true;
-        result.incomplete.push(`${file.path} (diff too large)`);
+        total.incomplete.push(`${file.path} (diff too large)`);
         return false;
     });
     const batches = batchFiles(fitting, batchChars);
     for (const file of batches.slice(MAX_BATCHES).flat()) {
-        result.incomplete.push(`${file.path} (PR too large)`);
+        total.incomplete.push(`${file.path} (PR too large)`);
     }
-    for (const batch of batches.slice(0, MAX_BATCHES)) {
-        const added = new Map(batch.map(file => [file.path, (0,review_protocol/* addedSourceLines */.zO)(file.patch)]));
+    // All changed files: a session may prove a defect in another batch.
+    const added = new Map(input.files.map(file => [file.path, (0,review_protocol/* addedSourceLines */.zO)(file.patch)]));
+    const reviewBatch = async (batch) => {
+        const result = emptyResult();
         let corrections = 0;
         let latest;
         // Small models skip the investigation unless an empty one is refused.
@@ -82621,7 +82625,7 @@ async function runDeepReview(input) {
             }
         }
         if (candidates.length === 0)
-            continue;
+            return result;
         let verdicts = new Map();
         const seenByVerifier = new ShownCode();
         try {
@@ -82690,8 +82694,36 @@ async function runDeepReview(input) {
             const unused = judged === 'high' && hasCaller(repo, item.path, item.line) === false;
             result.findings.push(formatFinding({ ...item, severity: unused ? 'medium' : judged }, verdict !== undefined, unused));
         }
+        return result;
+    };
+    // Batches are independent, so large PRs need not wait for one after another.
+    const queue = [...batches.slice(0, MAX_BATCHES).entries()];
+    const done = [];
+    await Promise.all(Array.from({ length: PARALLEL_BATCHES }, async () => {
+        for (let next = queue.shift(); next; next = queue.shift()) {
+            done[next[0]] = await reviewBatch(next[1]);
+        }
+    }));
+    for (const part of done) {
+        total.summaries.push(...part.summaries);
+        for (const finding of part.findings) {
+            // Two batches may reach the same defect through shared code.
+            const known = total.findings.some(other => other.path === finding.path &&
+                other.startLine === finding.startLine &&
+                other.message.split('\n', 1)[0] === finding.message.split('\n', 1)[0]);
+            if (!known)
+                total.findings.push(finding);
+        }
+        total.rejected += part.rejected;
+        total.invalid += part.invalid;
+        total.checks.push(...part.checks);
+        total.reviewedFiles.push(...part.reviewedFiles);
+        total.incomplete.push(...part.incomplete);
+        for (const key of Object.keys(part.usage)) {
+            total.usage[key] += part.usage[key];
+        }
     }
-    return result;
+    return total;
 }
 
 ;// CONCATENATED MODULE: ./lib/deep-text.js

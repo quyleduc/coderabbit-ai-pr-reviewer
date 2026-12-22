@@ -370,3 +370,16 @@ test('only three turns may read, however few calls each one has', async () => {
   assert.doesNotMatch(replies[2], /Reading budget/)
   assert.deepEqual(result.incomplete, [])
 })
+
+test('a session may report a changed file of another batch, and usage adds up', async () => {
+  const big = {path: 'src/big.c', patch: '@@ -0,0 +1,1000 @@\n' + Array.from({length: 1000}, (_, i) => `+int v${i};`).join('\n')}
+  const {result, requests} = await run(P, [[review()], [review()], [verdict('confirmed')], [verdict('confirmed')]], {
+    files: [{path: 'src/run.c', patch}, big], maxContextTokens: big.patch.length + 50
+  })
+  // Both sessions start before either is verified.
+  assert.match(requests[1].body.messages[0].content, /reviewing a pull request/)
+  assert.equal(result.findings.length, 1)
+  assert.equal(result.invalid, 0)
+  assert.deepEqual(result.reviewedFiles, ['src/run.c', 'src/big.c'])
+  assert.equal(result.usage.requests, 4)
+})
