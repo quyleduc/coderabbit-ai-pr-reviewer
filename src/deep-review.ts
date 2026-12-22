@@ -16,7 +16,8 @@ import {
   parsePatch,
   relatedCode,
   renderChangedFile,
-  ShownCode
+  ShownCode,
+  inconsistentHandling
   // eslint-disable-next-line import/extensions
 } from './deep-context.ts'
 import {
@@ -109,6 +110,7 @@ interface Verdict {
 const SEVERITIES: readonly FindingSeverity[] = ['low', 'medium', 'high']
 
 interface Submission {
+  checks: string[]
   summary: string
   candidates: Candidate[]
   invalid: number
@@ -134,6 +136,8 @@ export interface DeepReviewResult {
   rejected: number
   /** Findings that never matched the source and were dropped. */
   invalid: number
+  /** What each pass says it traced; for diagnosis, never published. */
+  checks: string[]
   reviewedFiles: string[]
   incomplete: string[]
   usage: ReviewUsage
@@ -279,6 +283,8 @@ const SUBMIT_VERDICTS: ToolSpec = {
 }
 
 const JUDGEMENT = `A documented precondition is a contract: a function that relies on it is not defective. The defect is a caller that breaks it, so name that caller. "Someone could pass NULL" is a guess.
+
+A problem that a comment or the PR text admits is still a defect if the code has it.
 
 Severity: high = normal use reaches it and causes a crash, data loss, exposure or wrong results. medium = reachable, but only in an unusual state or with limited harm. low = real, but nothing in the repository reaches it yet or the harm is minor.`
 
@@ -530,6 +536,8 @@ function reviewPrompt(
     focus === 'behavior'
       ? batch.filter(file => !isRuntimeCode(file.path)).map(render)
       : []
+  const hints =
+    focus === 'failure' ? inconsistentHandling(input.repo, shown) : []
   return [
     input.guidelines
       ? `## Maintainer guidelines (from the base branch)\n${input.guidelines}`
@@ -555,6 +563,11 @@ function reviewPrompt(
         )}`
       : '',
     FOCUS[focus],
+    hints.length > 0
+      ? `## Inconsistent error handling found by static search\nThe same operation is protected in one place and bare in another. Answer each in checks: what happens to the program when it fails here?\n${hints.join(
+          '\n'
+        )}`
+      : '',
     `Write summary, problem, trigger and impact in ${languageName(
       input.language
     )}, whatever language the code and PR text use.`
@@ -684,6 +697,7 @@ export async function runDeepReview(
     findings: [],
     rejected: 0,
     invalid: 0,
+    checks: [],
     reviewedFiles: [],
     incomplete: [],
     usage: {input: 0, cachedInput: 0, output: 0, requests: 0, estimatedInput: 0}
@@ -757,9 +771,23 @@ export async function runDeepReview(
     )
     let corrections = 0
     let latest: Submission | undefined
+    // Small models skip the investigation unless an empty one is refused.
+    const wantedChecks = Math.min(
+      8,
+      2 * batch.filter(file => isRuntimeCode(file.path)).length
+    )
+    let askedForChecks = false
     const onSubmit = (
       raw: Record<string, unknown>
     ): SubmitCheck<Submission> => {
+      const checks = Array.isArray(raw.checks) ? raw.checks : []
+      if (checks.length < wantedChecks && !askedForChecks) {
+        askedForChecks = true
+        return {
+          ok: false,
+          feedback: `Only ${checks.length} checks. Trace at least ${wantedChecks} different risky points in the code first, then submit checks and findings together.`
+        }
+      }
       if (!Array.isArray(raw.findings)) {
         return {ok: false, feedback: 'findings must be an array'}
       }
@@ -779,6 +807,12 @@ export async function runDeepReview(
         }
       }
       latest = {
+        checks: checks.slice(0, 20).map(item => {
+          const entry = record(item)
+          return [entry?.at, entry?.risk, entry?.result]
+            .map(part => String(part ?? '').slice(0, 200))
+            .join(' | ')
+        }),
         summary:
           typeof raw.summary === 'string'
             ? sanitizeFindingMessage(raw.summary.slice(0, 3000))
@@ -809,6 +843,7 @@ export async function runDeepReview(
       const seen = new ShownCode()
       corrections = 0
       latest = undefined
+      askedForChecks = false
       const label = focus === 'failure' ? 'failure pass: ' : ''
       try {
         const outcome = await runAgent({
@@ -851,6 +886,7 @@ export async function runDeepReview(
     for (const [index, submission] of submissions.entries()) {
       if (submission === undefined) continue
       result.invalid += submission.invalid
+      result.checks.push(...submission.checks)
       if (submission.summary && index === 0) {
         result.summaries.push(submission.summary)
       }

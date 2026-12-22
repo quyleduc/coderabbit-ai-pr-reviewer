@@ -81298,6 +81298,9 @@ function parsePatch(patch) {
 /** Remembers what one session has already seen, so nothing is sent twice. */
 class ShownCode {
     shown = new Map();
+    hasFile(path) {
+        return this.shown.has(path);
+    }
     has(path, line) {
         return this.shown.get(path)?.has(line) ?? false;
     }
@@ -81666,6 +81669,129 @@ function hasCaller(repo, path, at) {
     }
     return undefined;
 }
+/** Names too common to say anything about error handling. */
+const HARMLESS = new Set('get set has add append push pop join split strip format log debug info warning error isinstance getattr hasattr min max abs round sorted range enumerate zip map filter keys values items update extend copy replace lower upper startswith endswith String Number Boolean Array Object now time'.split(' '));
+function calledNames(line) {
+    const code = line.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+    if (/^\s*(?:\/\/|#|\*|(?:async\s+)?def\s|function\s|class\s)/.test(code)) {
+        return [];
+    }
+    return [...code.matchAll(/([A-Za-z_]\w*)\s*\(/g)]
+        .map(match => match[1])
+        .filter(name => !KEYWORDS.has(name) && !HARMLESS.has(name));
+}
+/** Splits every function of a file into guarded and unguarded calls. */
+function errorHandling(path, lines) {
+    const functions = [];
+    for (let head = 1; head <= lines.length; head++) {
+        const name = definedName(lines[head - 1], family(path));
+        if (!name || /^\s*(?:export\s+)?class\b/.test(lines[head - 1]))
+            continue;
+        const item = {
+            name,
+            from: head,
+            to: blockEnd(lines, head),
+            hasTry: false,
+            guarded: new Map(),
+            bare: new Map()
+        };
+        // Indentation of the try statement and which of its blocks we are in.
+        let depth = -1;
+        let inTry = false;
+        for (let at = head + 1; at <= item.to; at++) {
+            const line = lines[at - 1];
+            if (isFiller(line))
+                continue;
+            const level = indent(line);
+            if (/^\s*try\b\s*[:{]?\s*$/.test(line)) {
+                item.hasTry = true;
+                if (depth < 0 || level <= depth) {
+                    depth = level;
+                    inTry = true;
+                }
+                continue;
+            }
+            if (/^\s*\}?\s*(?:except|catch|finally|else)\b/.test(line)) {
+                if (level === depth)
+                    inTry = false;
+                if (level <= depth)
+                    continue;
+            }
+            else if (depth >= 0 && level <= depth) {
+                depth = -1;
+                inTry = false;
+            }
+            const names = calledNames(line);
+            if (names.length === 0)
+                continue;
+            if (inTry)
+                item.guarded.set(at, names);
+            else if (depth < 0)
+                item.bare.set(at, names);
+        }
+        functions.push(item);
+    }
+    return functions;
+}
+/**
+ * The same operation is protected in one place and bare in another, directly
+ * or through helpers of the same file. Inconsistent handling is a classic
+ * sign of a forgotten case, and finding it needs no model.
+ */
+function inconsistentHandling(repo, shown, limit = 10) {
+    const found = [];
+    for (const [path, content] of repo.files) {
+        if (!isRuntimeCode(path) || !shown.hasFile(path))
+            continue;
+        const lines = sourceLines(content);
+        const functions = errorHandling(path, lines);
+        const local = new Map(functions.map(item => [item.name, item]));
+        const guarded = new Map();
+        for (const item of functions) {
+            for (const [at, names] of item.guarded) {
+                for (const name of names)
+                    if (!guarded.has(name))
+                        guarded.set(name, at);
+            }
+        }
+        /** Path of helper names to an operation that is guarded elsewhere. */
+        const reach = (name, seen) => {
+            if (seen.has(name) || seen.size > 6)
+                return undefined;
+            seen.add(name);
+            if (guarded.has(name))
+                return [name];
+            const helper = local.get(name);
+            if (!helper)
+                return undefined;
+            for (const names of helper.bare.values()) {
+                for (const next of names) {
+                    const rest = reach(next, seen);
+                    if (rest)
+                        return [name, ...rest];
+                }
+            }
+            return undefined;
+        };
+        for (const item of functions.filter(entry => entry.hasTry)) {
+            for (const [at, names] of item.bare) {
+                if (!shown.has(path, at))
+                    continue;
+                for (const name of names) {
+                    const chain = reach(name, new Set([item.name]));
+                    const last = chain?.[chain.length - 1];
+                    if (!chain || last === undefined)
+                        continue;
+                    found.push(`${path}:${at}: ${clip(lines[at - 1].trim())}  [${chain.join(' -> ')} is bare here, but ${last} is inside try at line ${guarded.get(last)}]`);
+                    break;
+                }
+                if (found.length >= limit)
+                    return found;
+            }
+        }
+    }
+    return found;
+}
 
 // EXTERNAL MODULE: ./lib/review-protocol.js
 var review_protocol = __nccwpck_require__(9109);
@@ -81817,6 +81943,8 @@ const SUBMIT_VERDICTS = {
     })
 };
 const JUDGEMENT = `A documented precondition is a contract: a function that relies on it is not defective. The defect is a caller that breaks it, so name that caller. "Someone could pass NULL" is a guess.
+
+A problem that a comment or the PR text admits is still a defect if the code has it.
 
 Severity: high = normal use reaches it and causes a crash, data loss, exposure or wrong results. medium = reachable, but only in an unusual state or with limited harm. low = real, but nothing in the repository reaches it yet or the harm is minor.`;
 /**
@@ -82023,6 +82151,7 @@ function reviewPrompt(input, batch, shown, focus) {
     const rest = focus === 'behavior'
         ? batch.filter(file => !isRuntimeCode(file.path)).map(render)
         : [];
+    const hints = focus === 'failure' ? inconsistentHandling(input.repo, shown) : [];
     return [
         input.guidelines
             ? `## Maintainer guidelines (from the base branch)\n${input.guidelines}`
@@ -82043,6 +82172,9 @@ function reviewPrompt(input, batch, shown, focus) {
             ? `## Changed tests, documents and settings (untrusted)\n${rest.join('\n\n')}`
             : '',
         FOCUS[focus],
+        hints.length > 0
+            ? `## Inconsistent error handling found by static search\nThe same operation is protected in one place and bare in another. Answer each in checks: what happens to the program when it fails here?\n${hints.join('\n')}`
+            : '',
         `Write summary, problem, trigger and impact in ${languageName(input.language)}, whatever language the code and PR text use.`
     ]
         .filter(part => part !== '')
@@ -82144,6 +82276,7 @@ async function runDeepReview(input) {
         findings: [],
         rejected: 0,
         invalid: 0,
+        checks: [],
         reviewedFiles: [],
         incomplete: [],
         usage: { input: 0, cachedInput: 0, output: 0, requests: 0, estimatedInput: 0 }
@@ -82204,7 +82337,18 @@ async function runDeepReview(input) {
         const added = new Map(batch.map(file => [file.path, (0,review_protocol/* addedSourceLines */.zO)(file.patch)]));
         let corrections = 0;
         let latest;
+        // Small models skip the investigation unless an empty one is refused.
+        const wantedChecks = Math.min(8, 2 * batch.filter(file => isRuntimeCode(file.path)).length);
+        let askedForChecks = false;
         const onSubmit = (raw) => {
+            const checks = Array.isArray(raw.checks) ? raw.checks : [];
+            if (checks.length < wantedChecks && !askedForChecks) {
+                askedForChecks = true;
+                return {
+                    ok: false,
+                    feedback: `Only ${checks.length} checks. Trace at least ${wantedChecks} different risky points in the code first, then submit checks and findings together.`
+                };
+            }
             if (!Array.isArray(raw.findings)) {
                 return { ok: false, feedback: 'findings must be an array' };
             }
@@ -82223,6 +82367,12 @@ async function runDeepReview(input) {
                 }
             }
             latest = {
+                checks: checks.slice(0, 20).map(item => {
+                    const entry = deep_review_record(item);
+                    return [entry?.at, entry?.risk, entry?.result]
+                        .map(part => String(part ?? '').slice(0, 200))
+                        .join(' | ');
+                }),
                 summary: typeof raw.summary === 'string'
                     ? (0,review_protocol/* sanitizeFindingMessage */.AY)(raw.summary.slice(0, 3000))
                     : '',
@@ -82247,6 +82397,7 @@ async function runDeepReview(input) {
             const seen = new ShownCode();
             corrections = 0;
             latest = undefined;
+            askedForChecks = false;
             const label = focus === 'failure' ? 'failure pass: ' : '';
             try {
                 const outcome = await runAgent({
@@ -82292,6 +82443,7 @@ async function runDeepReview(input) {
             if (submission === undefined)
                 continue;
             result.invalid += submission.invalid;
+            result.checks.push(...submission.checks);
             if (submission.summary && index === 0) {
                 result.summaries.push(submission.summary);
             }

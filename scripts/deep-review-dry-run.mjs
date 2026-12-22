@@ -92,6 +92,7 @@ const result = await runDeepReview({
   }
 })
 console.log(result.summaries.join('\n\n'))
+if (env.SHOW_CHECKS) console.log('\nChecks:\n' + result.checks.join('\n'))
 for (const finding of result.findings) {
   console.log(`\n--- ${finding.path}:${finding.startLine}\n${finding.message}`)
 }

@@ -13,7 +13,8 @@ const finding = {
   rule_id: 'NULL_DEREF', problem: 'get_config can return NULL. cc @someone', trigger: 'run() before init',
   impact: 'Crash on dereference', support: [{path: 'src/config.c', line: 2, quote: 'return NULL;'}]
 }
-const review = (findings = [finding]) => ['submit_review', {summary: 'Reads the timeout.', findings}]
+const checks = Array.from({length: 8}, (_, i) => ({at: `a:${i}`, risk: 'r', result: 'ok'}))
+const review = (findings = [finding]) => ['submit_review', {checks, summary: 'Reads the timeout.', findings}]
 const verdict = (value, id = 1) => ['submit_verdicts', {verdicts: [{id, verdict: value, reason: 'traced'}]}]
 
 const wire = {
@@ -294,4 +295,13 @@ test('code without a caller cannot be rated high', async () => {
   const repo = {files: new Map([...files, ['src/app.c', 'int go(void) {\n  return run();\n}\n']]), omitted: new Set()}
   const used = await run(P, [[review()], [verdict('confirmed')]], {repo})
   assert.equal(used.result.findings[0].severity, 'high')
+})
+
+test('a submission without traced checks is sent back once', async () => {
+  const lazy = ['submit_review', {summary: 's', findings: []}]
+  const {result, requests} = await run(P, [[lazy], [lazy]])
+  assert.match(JSON.stringify(requests[1].body.messages.at(-1)), /Only 0 checks/)
+  assert.deepEqual(result.incomplete, [])
+  const good = await run(P, [[review([])]])
+  assert.equal(good.result.checks.length, 8)
 })

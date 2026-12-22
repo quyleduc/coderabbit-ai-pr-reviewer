@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {enclosingBlock, findSymbol, hasCaller, parsePatch, relatedCode, renderChangedFile, ShownCode} from '../src/deep-context.ts'
+import {enclosingBlock, findSymbol, hasCaller, parsePatch, relatedCode, renderChangedFile, ShownCode, inconsistentHandling} from '../src/deep-context.ts'
 
 const snapshot = entries => ({files: new Map(Object.entries(entries)), omitted: new Set()})
 const filler = Array.from({length: 150}, (_, i) => `int unused_${i};`).join('\n')
@@ -83,4 +83,22 @@ test('callers are judged only when a text search can tell', () => {
   assert.equal(hasCaller(repo, 'a.py', 5), false)
   assert.equal(hasCaller(repo, 'a.py', 9), undefined)
   assert.equal(hasCaller(repo, 'a.py', 12), undefined)
+})
+
+test('an operation guarded in one place and bare in another is reported with its path', () => {
+  // An interface stub with the same name must not hide the real operation.
+  const py = ['class S:', '    def _send(self, d):', '        self.tp.write(d)', '', '    def hello(self):', '        self._send(b"")', '',
+    '    def step(self):', '        name = str(1).strip()', '        try:', '            self.tp = self.open()', '        except Exception:', '            self.offline()', '            return',
+    '        self.hello()', '        self.count()', '        try:', '            self.tp.write(b"x")', '        except OSError:', '            self.offline()', '',
+    '    def plain(self):', '        self.hello()', '', 'class T:', '    def write(self, d): ...']
+  const ts = ['export function load() {', '  parse(a)', '  try {', '    parse(b)', '  } catch (e) {', '    report(e)', '  }', '}']
+  const repo = snapshot({'s.py': py.join('\n'), 'b.ts': ts.join('\n')})
+  const shown = new ShownCode()
+  shown.add('s.py', {from: 1, to: py.length})
+  shown.add('b.ts', {from: 1, to: ts.length})
+  const hints = inconsistentHandling(repo, shown)
+  assert.equal(hints.length, 2)
+  assert.match(hints[0], /^s\.py:15: self\.hello\(\) {2}\[hello -> _send -> write is bare here, but write is inside try at line 18\]$/)
+  assert.match(hints[1], /^b\.ts:2: parse\(a\) /)
+  assert.deepEqual(inconsistentHandling(repo, new ShownCode()), [])
 })

@@ -150,6 +150,10 @@ export function parsePatch(patch: string): PatchLines {
 export class ShownCode {
   private readonly shown = new Map<string, Set<number>>()
 
+  hasFile(path: string): boolean {
+    return this.shown.has(path)
+  }
+
   has(path: string, line: number): boolean {
     return this.shown.get(path)?.has(line) ?? false
   }
@@ -581,4 +585,137 @@ export function hasCaller(
     )
   }
   return undefined
+}
+
+/** Names too common to say anything about error handling. */
+const HARMLESS = new Set(
+  'get set has add append push pop join split strip format log debug info warning error isinstance getattr hasattr min max abs round sorted range enumerate zip map filter keys values items update extend copy replace lower upper startswith endswith String Number Boolean Array Object now time'.split(
+    ' '
+  )
+)
+
+function calledNames(line: string): string[] {
+  const code = line.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""')
+  if (/^\s*(?:\/\/|#|\*|(?:async\s+)?def\s|function\s|class\s)/.test(code)) {
+    return []
+  }
+  return [...code.matchAll(/([A-Za-z_]\w*)\s*\(/g)]
+    .map(match => match[1])
+    .filter(name => !KEYWORDS.has(name) && !HARMLESS.has(name))
+}
+
+interface Handled {
+  name: string
+  from: number
+  to: number
+  hasTry: boolean
+  /** Calls by line, split by whether a try block covers them. */
+  guarded: Map<number, string[]>
+  bare: Map<number, string[]>
+}
+
+/** Splits every function of a file into guarded and unguarded calls. */
+function errorHandling(path: string, lines: readonly string[]): Handled[] {
+  const functions: Handled[] = []
+  for (let head = 1; head <= lines.length; head++) {
+    const name = definedName(lines[head - 1], family(path))
+    if (!name || /^\s*(?:export\s+)?class\b/.test(lines[head - 1])) continue
+    const item: Handled = {
+      name,
+      from: head,
+      to: blockEnd(lines, head),
+      hasTry: false,
+      guarded: new Map(),
+      bare: new Map()
+    }
+    // Indentation of the try statement and which of its blocks we are in.
+    let depth = -1
+    let inTry = false
+    for (let at = head + 1; at <= item.to; at++) {
+      const line = lines[at - 1]
+      if (isFiller(line)) continue
+      const level = indent(line)
+      if (/^\s*try\b\s*[:{]?\s*$/.test(line)) {
+        item.hasTry = true
+        if (depth < 0 || level <= depth) {
+          depth = level
+          inTry = true
+        }
+        continue
+      }
+      if (/^\s*\}?\s*(?:except|catch|finally|else)\b/.test(line)) {
+        if (level === depth) inTry = false
+        if (level <= depth) continue
+      } else if (depth >= 0 && level <= depth) {
+        depth = -1
+        inTry = false
+      }
+      const names = calledNames(line)
+      if (names.length === 0) continue
+      if (inTry) item.guarded.set(at, names)
+      else if (depth < 0) item.bare.set(at, names)
+    }
+    functions.push(item)
+  }
+  return functions
+}
+
+/**
+ * The same operation is protected in one place and bare in another, directly
+ * or through helpers of the same file. Inconsistent handling is a classic
+ * sign of a forgotten case, and finding it needs no model.
+ */
+export function inconsistentHandling(
+  repo: RepoSnapshot,
+  shown: ShownCode,
+  limit = 10
+): string[] {
+  const found: string[] = []
+  for (const [path, content] of repo.files) {
+    if (!isRuntimeCode(path) || !shown.hasFile(path)) continue
+    const lines = sourceLines(content)
+    const functions = errorHandling(path, lines)
+    const local = new Map(functions.map(item => [item.name, item]))
+    const guarded = new Map<string, number>()
+    for (const item of functions) {
+      for (const [at, names] of item.guarded) {
+        for (const name of names) if (!guarded.has(name)) guarded.set(name, at)
+      }
+    }
+    /** Path of helper names to an operation that is guarded elsewhere. */
+    const reach = (name: string, seen: Set<string>): string[] | undefined => {
+      if (seen.has(name) || seen.size > 6) return undefined
+      seen.add(name)
+      if (guarded.has(name)) return [name]
+      const helper = local.get(name)
+      if (!helper) return undefined
+      for (const names of helper.bare.values()) {
+        for (const next of names) {
+          const rest = reach(next, seen)
+          if (rest) return [name, ...rest]
+        }
+      }
+      return undefined
+    }
+    for (const item of functions.filter(entry => entry.hasTry)) {
+      for (const [at, names] of item.bare) {
+        if (!shown.has(path, at)) continue
+        for (const name of names) {
+          const chain = reach(name, new Set([item.name]))
+          const last = chain?.[chain.length - 1]
+          if (!chain || last === undefined) continue
+          found.push(
+            `${path}:${at}: ${clip(lines[at - 1].trim())}  [${chain.join(
+              ' -> '
+            )} is bare here, but ${last} is inside try at line ${guarded.get(
+              last
+            )}]`
+          )
+          break
+        }
+        if (found.length >= limit) return found
+      }
+    }
+  }
+  return found
 }
