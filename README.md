@@ -55,6 +55,7 @@ All inputs and defaults are defined in [action.yml](action.yml). Common options:
 - `openai_light_model` / `openai_heavy_model`: model IDs for summary/triage and hunk review
 - `max_files`: maximum files processed (`150` default in `action.yml`; `20` recommended in [docs/PRODUCTION_REVIEW_POLICY.md](docs/PRODUCTION_REVIEW_POLICY.md))
 - `openai_retries`: retry attempts (`5` default in `action.yml`; `1` recommended for free-tier providers)
+- `review_mode`: `'fast'` (default, diff hunks only) or `'deep'` (read-only agent over the whole repository, see [docs/DEEP_REVIEW.md](docs/DEEP_REVIEW.md))
 - `context_provider`: `'none'` (default, hunk-only) or `'ast'` (C cross-file `CALLS` via GitHub API)
 - `language`: response ISO language code (default `en-US`)
 

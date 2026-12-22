@@ -13,6 +13,7 @@ import {
   SHORT_SUMMARY_START_TAG,
   SUMMARIZE_TAG
 } from './commenter'
+import {deepReview} from './deep-publish'
 import {Inputs} from './inputs'
 import {octokit} from './octokit'
 import {type Options} from './options'
@@ -158,7 +159,11 @@ export const codeReview = async (
   // 300-file cap cannot prove an incremental subset is complete, so we
   // deliberately trade extra model cost for auditable full-PR coverage.
   // Bind replay suppression to BOTH base/head SHAs: base can be retargeted.
-  const currentScopeMarker = `<!-- coderabbit:review-scope-v1:${context.payload.pull_request.base.sha}:${context.payload.pull_request.head.sha} -->`
+  const currentScopeMarker = `<!-- coderabbit:review-scope-v1:${
+    options.reviewMode === 'deep' && !options.disableReview ? 'deep:' : ''
+  }${context.payload.pull_request.base.sha}:${
+    context.payload.pull_request.head.sha
+  } -->`
 
   let currentPR
   try {
@@ -255,6 +260,22 @@ export const codeReview = async (
 
   if (filterSelectedFiles.length === 0) {
     warning('Skipped: filterSelectedFiles is null')
+    return
+  }
+
+  // disable_review keeps the summary-only path below.
+  if (options.reviewMode === 'deep' && !options.disableReview) {
+    await deepReview(commenter, options, {
+      selected: filterSelectedFiles,
+      ignored: filterIgnoredFiles,
+      title: inputs.title,
+      description: inputs.description,
+      completionMarker: `${commenter.addReviewedCommitId(
+        existingCommitIdsBlock,
+        context.payload.pull_request.head.sha
+      )}\n${REVIEW_COMPLETE_TAG}\n${currentScopeMarker}`,
+      previousCommitsBlock: existingCommitIdsBlock
+    })
     return
   }
 

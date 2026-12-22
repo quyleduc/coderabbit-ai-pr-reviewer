@@ -19,6 +19,8 @@ export interface LlmTextRequest extends LlmConnection {
   retries?: number
   retryRateLimits?: boolean
   retryEmptyOutput?: boolean
+  /** Shortest wait after HTTP 429 when the server sends no Retry-After. */
+  rateLimitDelayMs?: number
   fetcher?: ResponsesRequest['fetcher']
   delay?: ResponsesRequest['delay']
 }
@@ -31,7 +33,7 @@ function record(value: unknown): JsonRecord | null {
     : null
 }
 
-function baseUrl(value: string): URL {
+export function baseUrl(value: string): URL {
   let url: URL
   try {
     url = new URL(value)
@@ -53,7 +55,7 @@ function baseUrl(value: string): URL {
   return url
 }
 
-function endpoint(base: URL, path: string): string {
+export function endpoint(base: URL, path: string): string {
   return `${base.origin}${base.pathname}/${path}`
 }
 
@@ -67,7 +69,7 @@ function boundedText(text: string, protocol: string): string {
 const pause = (ms: number): Promise<void> =>
   new Promise(resolve => setTimeout(resolve, ms))
 
-async function postJson(
+export async function postJson<T = string>(
   url: string,
   headers: Record<string, string>,
   body: string,
@@ -79,10 +81,11 @@ async function postJson(
     | 'retries'
     | 'retryRateLimits'
     | 'retryEmptyOutput'
+    | 'rateLimitDelayMs'
   >,
   // eslint-disable-next-line no-unused-vars
-  extractText: (raw: unknown) => string
-): Promise<string> {
+  extractText: (raw: unknown) => T
+): Promise<T> {
   const fetcher = options.fetcher ?? fetch
   const delay = options.delay ?? pause
   const timeoutMs = options.timeoutMs ?? 120000
@@ -125,7 +128,15 @@ async function postJson(
         (response.status !== 429 || retryRateLimits) &&
         attempt < retries
       ) {
-        await delay(Math.min(1000 * 2 ** attempt, 10000))
+        const backoff = Math.min(1000 * 2 ** attempt, 10000)
+        const asked = Number(response.headers?.get?.('retry-after')) * 1000
+        await delay(
+          response.status !== 429
+            ? backoff
+            : asked > 0
+            ? Math.min(Math.max(asked, backoff), 120000)
+            : Math.max(backoff, options.rateLimitDelayMs ?? 0)
+        )
         continue
       }
       throw new Error(`LLM HTTP ${response.status}`)

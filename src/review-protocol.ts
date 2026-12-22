@@ -47,7 +47,7 @@ function parseJsonResponse(text: string): unknown {
   }
 }
 
-function addedSourceLines(diff: string): {
+export function addedSourceLines(diff: string): {
   texts: Map<number, string>
   counts: Map<string, number>
   hunks: number

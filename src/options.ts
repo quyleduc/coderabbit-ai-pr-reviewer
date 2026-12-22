@@ -38,6 +38,9 @@ export class Options {
   language: string
   llmProvider: string
   llmProtocol: string
+  reviewMode: 'fast' | 'deep'
+  deepMaxOutputTokens: number
+  deepContextTokens: number
 
   constructor(
     debug: boolean,
@@ -58,8 +61,22 @@ export class Options {
     apiBaseUrl = '',
     language = 'en-US',
     llmProvider = 'openai',
-    llmProtocol = 'auto'
+    llmProtocol = 'auto',
+    reviewMode = 'fast',
+    deepMaxOutputTokens = '16000',
+    deepContextTokens = '128000'
   ) {
+    this.reviewMode = reviewMode === 'deep' ? 'deep' : 'fast'
+    this.deepMaxOutputTokens = parseIntWithFallback(
+      deepMaxOutputTokens,
+      16000,
+      1024
+    )
+    this.deepContextTokens = parseIntWithFallback(
+      deepContextTokens,
+      128000,
+      16000
+    )
     this.debug = debug
     this.disableReview = disableReview
     this.disableReleaseNotes = disableReleaseNotes
@@ -118,6 +135,7 @@ export class Options {
     info(`llm_provider: ${this.llmProvider}`)
     info(`llm_protocol: ${this.llmProtocol}`)
     info(`language: ${this.language}`)
+    info(`review_mode: ${this.reviewMode}`)
   }
 
   checkPath(path: string): boolean {

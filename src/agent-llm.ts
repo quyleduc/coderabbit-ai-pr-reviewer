@@ -1,0 +1,385 @@
+/**
+ * Provider-neutral tool-calling session for the deep reviewer: OpenAI Chat
+ * Completions, OpenAI Responses and Anthropic Messages. History is append-only so provider prompt caches and reasoning blocks stay valid.
+ */
+// eslint-disable-next-line import/extensions
+import type {LlmConnection} from './llm-provider.ts'
+// eslint-disable-next-line import/extensions
+import type {ResponsesRequest} from './responses-client.ts'
+// eslint-disable-next-line import/extensions
+import {baseUrl, endpoint, postJson} from './llm-adapters.ts'
+
+export interface ToolSpec {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+}
+
+export interface ToolCall {
+  id: string
+  name: string
+  /** null when the model produced arguments that are not a JSON object. */
+  input: Record<string, unknown> | null
+}
+
+export interface ToolResult {
+  id: string
+  content: string
+  isError: boolean
+}
+
+export interface TokenUsage {
+  input: number
+  cachedInput: number
+  output: number
+}
+
+export interface AgentTurn {
+  calls: ToolCall[]
+  stop: 'tools' | 'end' | 'truncated' | 'refused'
+  usage: TokenUsage
+}
+
+export interface AgentSession {
+  // eslint-disable-next-line no-unused-vars
+  addUser(text: string): void
+  // eslint-disable-next-line no-unused-vars
+  addToolResults(results: readonly ToolResult[], note?: string): void
+  next(): Promise<AgentTurn>
+}
+
+export interface AgentSessionOptions {
+  connection: LlmConnection
+  model: string
+  system: string
+  tools: readonly ToolSpec[]
+  maxOutputTokens: number
+  timeoutMs?: number
+  retries?: number
+  retryRateLimits?: boolean
+  rateLimitDelayMs?: number
+  fetcher?: ResponsesRequest['fetcher']
+  delay?: ResponsesRequest['delay']
+}
+
+type Json = Record<string, unknown>
+
+function record(value: unknown): Json | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Json)
+    : null
+}
+
+function count(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : 0
+}
+
+function parseArguments(raw: unknown): Json | null {
+  if (typeof raw !== 'string') return record(raw)
+  try {
+    return record(JSON.parse(raw.trim() === '' ? '{}' : raw))
+  } catch {
+    return null
+  }
+}
+
+function callFrom(id: unknown, name: unknown, input: Json | null): ToolCall {
+  if (typeof id !== 'string' || !id || typeof name !== 'string' || !name) {
+    throw new Error('LLM returned a malformed tool call')
+  }
+  return {id, name, input}
+}
+
+function anthropicSession(options: AgentSessionOptions): AgentSession {
+  const messages: Json[] = []
+  const url = endpoint(baseUrl(options.connection.apiBaseUrl), 'messages')
+  return {
+    addUser(text) {
+      messages.push({role: 'user', content: [{type: 'text', text}]})
+    },
+    addToolResults(results, note) {
+      // All results must share one user message, before any text block.
+      const content: Json[] = results.map(result => ({
+        type: 'tool_result',
+        // eslint-disable-next-line camelcase
+        tool_use_id: result.id,
+        content: result.content,
+        // eslint-disable-next-line camelcase
+        ...(result.isError ? {is_error: true} : {})
+      }))
+      if (note) content.push({type: 'text', text: note})
+      messages.push({role: 'user', content})
+    },
+    async next() {
+      const body = {
+        model: options.model,
+        // eslint-disable-next-line camelcase
+        max_tokens: options.maxOutputTokens,
+        // eslint-disable-next-line camelcase
+        cache_control: {type: 'ephemeral'},
+        system: options.system,
+        tools: options.tools.map(tool => ({
+          name: tool.name,
+          description: tool.description,
+          // eslint-disable-next-line camelcase
+          input_schema: tool.inputSchema
+        })),
+        messages
+      }
+      return postJson(
+        url,
+        {
+          'x-api-key': options.connection.apiKey,
+          'anthropic-version': '2023-06-01',
+          'content-type': 'application/json'
+        },
+        JSON.stringify(body),
+        options,
+        raw => {
+          const root = record(raw)
+          if (!root || !Array.isArray(root.content)) {
+            throw new Error('Anthropic response has no content')
+          }
+          const usage = record(root.usage)
+          const cached = count(usage?.cache_read_input_tokens)
+          const turn: AgentTurn = {
+            calls: [],
+            stop: 'end',
+            usage: {
+              input:
+                count(usage?.input_tokens) +
+                count(usage?.cache_creation_input_tokens) +
+                cached,
+              cachedInput: cached,
+              output: count(usage?.output_tokens)
+            }
+          }
+          const reason = root.stop_reason
+          if (reason === 'tool_use') {
+            turn.stop = 'tools'
+            for (const part of root.content) {
+              const item = record(part)
+              if (item?.type === 'tool_use') {
+                turn.calls.push(
+                  callFrom(item.id, item.name, record(item.input))
+                )
+              }
+            }
+            if (turn.calls.length === 0) {
+              throw new Error('Anthropic response has no tool call')
+            }
+          } else if (reason === 'refusal') {
+            turn.stop = 'refused'
+          } else if (reason !== 'end_turn' && reason !== 'stop_sequence') {
+            turn.stop = 'truncated'
+          }
+          // Echo verbatim: thinking blocks are only valid unmodified.
+          if (root.content.length > 0) {
+            messages.push({role: 'assistant', content: root.content})
+          }
+          return turn
+        }
+      )
+    }
+  }
+}
+
+function openAiSession(options: AgentSessionOptions): AgentSession {
+  const messages: Json[] = [{role: 'system', content: options.system}]
+  const base = baseUrl(options.connection.apiBaseUrl)
+  const url = endpoint(base, 'chat/completions')
+  // OpenAI reasoning models reject max_tokens; most compatible servers only
+  // know max_tokens.
+  const limitField =
+    base.hostname === 'api.openai.com' ? 'max_completion_tokens' : 'max_tokens'
+  return {
+    addUser(text) {
+      messages.push({role: 'user', content: text})
+    },
+    addToolResults(results, note) {
+      for (const result of results) {
+        messages.push({
+          role: 'tool',
+          // eslint-disable-next-line camelcase
+          tool_call_id: result.id,
+          content: result.isError ? `ERROR: ${result.content}` : result.content
+        })
+      }
+      if (note) messages.push({role: 'user', content: note})
+    },
+    async next() {
+      const headers: Record<string, string> = {
+        authorization: `Bearer ${options.connection.apiKey}`,
+        'content-type': 'application/json'
+      }
+      if (options.connection.apiOrg) {
+        headers['openai-organization'] = options.connection.apiOrg
+      }
+      const body = {
+        model: options.model,
+        [limitField]: options.maxOutputTokens,
+        tools: options.tools.map(tool => ({
+          type: 'function',
+          function: {
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.inputSchema
+          }
+        })),
+        messages,
+        stream: false
+      }
+      return postJson(url, headers, JSON.stringify(body), options, raw => {
+        const root = record(raw)
+        const choices = root?.choices
+        const choice = Array.isArray(choices) ? record(choices[0]) : null
+        const message = record(choice?.message)
+        if (!message) {
+          throw new Error('Chat Completions response has no choices')
+        }
+        const usage = record(root?.usage)
+        const turn: AgentTurn = {
+          calls: [],
+          stop: 'end',
+          usage: {
+            input: count(usage?.prompt_tokens),
+            cachedInput: count(
+              record(usage?.prompt_tokens_details)?.cached_tokens
+            ),
+            output: count(usage?.completion_tokens)
+          }
+        }
+        const rawCalls = Array.isArray(message.tool_calls)
+          ? message.tool_calls
+          : []
+        if (choice?.finish_reason === 'length') turn.stop = 'truncated'
+        else if (choice?.finish_reason === 'content_filter')
+          turn.stop = 'refused'
+        else if (rawCalls.length > 0) {
+          // Some servers report "stop" alongside tool calls; trust the calls.
+          turn.stop = 'tools'
+          turn.calls = rawCalls.map(rawCall => {
+            const item = record(rawCall)
+            const fn = record(item?.function)
+            return callFrom(item?.id, fn?.name, parseArguments(fn?.arguments))
+          })
+        }
+        const echo: Json = {role: 'assistant', content: message.content ?? ''}
+        // eslint-disable-next-line camelcase
+        if (rawCalls.length > 0) echo.tool_calls = rawCalls
+        // Reasoning models behind compatible APIs may need these replayed.
+        for (const key of ['reasoning_content', 'reasoning_details']) {
+          if (message[key] !== undefined && message[key] !== null) {
+            echo[key] = message[key]
+          }
+        }
+        messages.push(echo)
+        return turn
+      })
+    }
+  }
+}
+
+function responsesSession(options: AgentSessionOptions): AgentSession {
+  const items: unknown[] = []
+  const url = endpoint(baseUrl(options.connection.apiBaseUrl), 'responses')
+  return {
+    addUser(text) {
+      items.push({role: 'user', content: text})
+    },
+    addToolResults(results, note) {
+      for (const result of results) {
+        items.push({
+          type: 'function_call_output',
+          // eslint-disable-next-line camelcase
+          call_id: result.id,
+          output: result.isError ? `ERROR: ${result.content}` : result.content
+        })
+      }
+      if (note) items.push({role: 'user', content: note})
+    },
+    async next() {
+      const headers: Record<string, string> = {
+        authorization: `Bearer ${options.connection.apiKey}`,
+        'content-type': 'application/json'
+      }
+      if (options.connection.apiOrg) {
+        headers['openai-organization'] = options.connection.apiOrg
+      }
+      const body = {
+        model: options.model,
+        instructions: options.system,
+        // eslint-disable-next-line camelcase
+        max_output_tokens: options.maxOutputTokens,
+        tools: options.tools.map(tool => ({
+          type: 'function',
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.inputSchema,
+          strict: false
+        })),
+        input: items,
+        // Stateless, so reasoning has to travel with the history.
+        store: false,
+        include: ['reasoning.encrypted_content']
+      }
+      return postJson(url, headers, JSON.stringify(body), options, raw => {
+        const root = record(raw)
+        if (!root || !Array.isArray(root.output)) {
+          throw new Error('Responses API returned no output')
+        }
+        const usage = record(root.usage)
+        const turn: AgentTurn = {
+          calls: [],
+          stop: 'end',
+          usage: {
+            input: count(usage?.input_tokens),
+            cachedInput: count(
+              record(usage?.input_tokens_details)?.cached_tokens
+            ),
+            output: count(usage?.output_tokens)
+          }
+        }
+        if (root.status === 'incomplete') {
+          turn.stop =
+            record(root.incomplete_details)?.reason === 'content_filter'
+              ? 'refused'
+              : 'truncated'
+        } else if (root.status !== 'completed') {
+          throw new Error('Responses API did not complete')
+        } else {
+          for (const output of root.output) {
+            const item = record(output)
+            if (item?.type === 'function_call') {
+              turn.calls.push(
+                callFrom(
+                  item.call_id,
+                  item.name,
+                  parseArguments(item.arguments)
+                )
+              )
+            }
+          }
+          if (turn.calls.length > 0) turn.stop = 'tools'
+        }
+        items.push(...root.output)
+        return turn
+      })
+    }
+  }
+}
+
+export function createAgentSession(options: AgentSessionOptions): AgentSession {
+  switch (options.connection.protocol) {
+    case 'anthropic-messages':
+      return anthropicSession(options)
+    case 'openai-chat-completions':
+      return openAiSession(options)
+    case 'openai-responses':
+      return responsesSession(options)
+    default:
+      throw new Error('Deep review does not support this LLM protocol')
+  }
+}

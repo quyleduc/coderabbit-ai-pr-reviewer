@@ -1,0 +1,219 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {createAgentSession} from '../src/agent-llm.ts'
+import {batchFiles, runDeepReview} from '../src/deep-review.ts'
+
+const patch = '@@ -1,3 +1,3 @@\n int run(void) {\n-  return 1;\n+  return get_config()->timeout;\n }'
+const files = new Map([
+  ['src/run.c', 'int run(void) {\n  return get_config()->timeout;\n}\n'],
+  ['src/config.c', 'struct cfg *get_config(void) {\n  return NULL;\n}\n']
+])
+const finding = {
+  path: 'src/run.c', line: 2, evidence: 'return get_config()->timeout;', severity: 'high',
+  rule_id: 'NULL_DEREF', problem: 'get_config can return NULL. cc @someone', trigger: 'run() before init',
+  impact: 'Crash on dereference', support: [{path: 'src/config.c', line: 2, quote: 'return NULL;'}]
+}
+const review = (findings = [finding]) => ['submit_review', {summary: 'Reads the timeout.', findings}]
+const verdict = (value, id = 1) => ['submit_verdicts', {verdicts: [{id, verdict: value, reason: 'traced'}]}]
+
+const wire = {
+  'anthropic-messages': calls => ({
+    stop_reason: calls.length ? 'tool_use' : 'end_turn',
+    content: [{type: 'thinking', thinking: '', signature: 'sig'},
+      ...calls.map(([name, input], i) => ({type: 'tool_use', id: `c${i}`, name, input}))],
+    usage: {input_tokens: 10, cache_read_input_tokens: 5, output_tokens: 3}
+  }),
+  'openai-chat-completions': calls => ({
+    choices: [{finish_reason: calls.length ? 'tool_calls' : 'stop', message: {role: 'assistant', content: null,
+      reasoning_content: 'r', tool_calls: calls.map(([name, input], i) => ({id: `c${i}`, type: 'function',
+        function: {name, arguments: typeof input === 'string' ? input : JSON.stringify(input)}}))}}],
+    usage: {prompt_tokens: 15, prompt_tokens_details: {cached_tokens: 5}, completion_tokens: 3}
+  }),
+  'openai-responses': calls => ({
+    status: 'completed', output: [{type: 'reasoning', id: 'r', encrypted_content: 'e'},
+      ...calls.map(([name, input], i) => ({type: 'function_call', call_id: `c${i}`, name, arguments: JSON.stringify(input)}))],
+    usage: {input_tokens: 15, input_tokens_details: {cached_tokens: 5}, output_tokens: 3}
+  })
+}
+
+async function run(protocol, script, overrides = {}) {
+  const requests = []
+  const queue = [...script]
+  const fetcher = async (url, init) => {
+    requests.push({url, headers: init.headers, body: JSON.parse(init.body)})
+    const step = queue.shift()
+    if (step === undefined) throw new Error('script exhausted')
+    if (typeof step === 'number') return {ok: false, status: step, json: async () => ({})}
+    return {ok: true, status: 200, json: async () => wire[protocol](step)}
+  }
+  const result = await runDeepReview({
+    title: 't', description: 'd', files: [{path: 'src/run.c', patch}], unreviewable: [],
+    repo: {files, omitted: new Set()}, readBaseFile: async () => null, guidelines: '', language: 'vi', maxContextTokens: 100000,
+    createSession: (system, tools) => createAgentSession({
+      connection: {apiKey: 'k', apiBaseUrl: 'https://llm.example.com/v1', protocol},
+      model: 'm1', system, tools, maxOutputTokens: 1000, retries: 0, fetcher, delay: async () => {}
+    }), ...overrides
+  })
+  assert.equal(queue.length, 0, 'every scripted turn is used')
+  return {result, requests}
+}
+
+for (const protocol of Object.keys(wire)) {
+  test(`${protocol}: reads across files, then verifies and reports`, async () => {
+    const {result, requests} = await run(protocol, [
+      [['grep', {query: 'get_config'}], ['read_file', {path: 'src/config.c'}]],
+      [review()],
+      [verdict('confirmed')]
+    ])
+    assert.equal(result.findings.length, 1)
+    assert.equal(result.findings[0].verified, true)
+    assert.match(result.findings[0].message, /^\*\*HIGH \/ NULL_DEREF\*\*\n\n/)
+    assert.match(result.findings[0].message, /`src\/config\.c:2`/)
+    assert.doesNotMatch(result.findings[0].message, /@someone/)
+    assert.deepEqual(result.usage, {input: 45, cachedInput: 15, output: 9})
+
+    const history = i => requests[i].body.messages ?? requests[i].body.input
+    const second = history(1)
+    const sent = JSON.stringify(second)
+    assert.match(sent, /src\/run\.c:2: return get_config/)
+    assert.match(sent, /2: {3}return NULL;/)
+    // History is append-only and provider reasoning is replayed untouched.
+    assert.deepEqual(second.slice(0, history(0).length), history(0))
+    if (protocol === 'anthropic-messages') {
+      assert.equal(second.length, 3)
+      assert.deepEqual(second[1].content[0], {type: 'thinking', thinking: '', signature: 'sig'})
+      assert.deepEqual(second[2].content.map(part => part.tool_use_id), ['c0', 'c1'])
+      assert.ok(requests[0].url.endsWith('/messages'))
+      assert.equal(requests[0].body.tool_choice, undefined)
+    } else if (protocol === 'openai-responses') {
+      assert.equal(second[1].encrypted_content, 'e')
+      assert.deepEqual(second.slice(-2).map(m => [m.type, m.call_id]), [['function_call_output', 'c0'], ['function_call_output', 'c1']])
+      assert.ok(requests[0].url.endsWith('/responses'))
+      assert.equal(requests[0].body.store, false)
+    } else {
+      assert.equal(second.at(-3).reasoning_content, 'r')
+      assert.deepEqual(second.slice(-2).map(m => m.tool_call_id), ['c0', 'c1'])
+      assert.ok(requests[0].url.endsWith('/chat/completions'))
+      assert.equal(requests[0].body.max_tokens, 1000)
+    }
+    // The verifier starts fresh, without the reviewer's reasoning.
+    assert.doesNotMatch(JSON.stringify(history(2)), /tool_result|tool_calls|function_call/)
+  })
+
+  test(`${protocol}: rejected findings are not reported`, async () => {
+    const {result} = await run(protocol, [[review()], [verdict('rejected')]])
+    assert.equal(result.findings.length, 0)
+    assert.equal(result.rejected, 1)
+  })
+}
+
+const P = 'openai-chat-completions'
+
+test('bad evidence is sent back, and valid findings survive repeated bad ones', async () => {
+  const bad = {...finding, line: 1}
+  const {result, requests} = await run(P, [
+    [review([finding, bad])], [review([finding, bad])], [review([finding, bad])], [verdict('confirmed')]
+  ])
+  assert.match(requests[1].body.messages.at(-1).content, /src\/run\.c:1 is not an added line/)
+  assert.equal(result.findings.length, 1)
+  assert.equal(result.invalid, 1)
+})
+
+test('invented supporting code is refused', async () => {
+  const fake = {...finding, support: [{path: 'src/config.c', line: 1, quote: 'return NULL;'}]}
+  const {requests} = await run(P, [[review([fake])], [review([])]])
+  assert.match(requests[1].body.messages.at(-1).content, /support quote does not match src\/config\.c:1/)
+})
+
+test('verifier failure keeps the finding but labels it', async () => {
+  const {result} = await run(P, [[review()], 500])
+  assert.equal(result.findings[0].verified, false)
+  assert.match(result.findings[0].message, /Not independently verified/)
+})
+
+test('a failed session is incomplete, never clean', async () => {
+  const {result} = await run(P, [500])
+  assert.deepEqual(result.reviewedFiles, [])
+  assert.deepEqual(result.incomplete, ['src/run.c (model request failed)'])
+})
+
+test('malformed arguments, unknown tools and paths outside the repo are errors, not crashes', async () => {
+  const {requests} = await run(P, [
+    [['grep', '{oops'], ['shell', {cmd: 'id'}], ['read_file', {path: '../../etc/passwd'}]], [], [review([])]
+  ])
+  const replies = requests[1].body.messages.slice(-3).map(m => m.content)
+  assert.match(replies[0], /valid JSON object/)
+  assert.match(replies[1], /Unknown tool/)
+  assert.match(replies[2], /No such file/)
+  assert.match(requests[2].body.messages.at(-1).content, /submit_review/)
+})
+
+test('a model that never submits stops at the turn limit', async () => {
+  const {result, requests} = await run(P, Array.from({length: 40}, () => [['list_files', {}]]))
+  assert.equal(requests.length, 40)
+  assert.deepEqual(result.incomplete, ['src/run.c (turn_limit)'])
+})
+
+test('large PRs are split and overflow is disclosed', async () => {
+  const many = Array.from({length: 8}, (_, i) => ({path: `f${i}.c`, patch: 'x'.repeat(90000)}))
+  assert.equal(batchFiles(many).length, 8)
+  const {result} = await run(P, Array.from({length: 6}, () => [review([])]), {files: many})
+  assert.deepEqual(result.incomplete, ['f6.c (PR too large)', 'f7.c (PR too large)'])
+})
+
+test('valid findings survive when the correction round fails', async () => {
+  const {result} = await run(P, [[review([finding, {...finding, line: 1}])], 500, [verdict('confirmed')]])
+  assert.equal(result.findings.length, 1)
+  assert.equal(result.invalid, 1)
+  assert.deepEqual(result.incomplete, ['src/run.c (model request failed)'])
+})
+
+test('findings over the cap are disclosed as incomplete', async () => {
+  const flood = Array.from({length: 51}, () => finding)
+  const verdicts = ['submit_verdicts', {verdicts: Array.from({length: 50}, (_, i) => ({id: i + 1, verdict: 'rejected', reason: 'x'}))}]
+  const {result} = await run(P, [[review(flood)], [review(flood)], [review(flood)], [verdicts]])
+  assert.deepEqual(result.incomplete, ['src/run.c (too many findings)'])
+})
+
+test('reading stops before the context window is full', async () => {
+  const big = {files: new Map([...files, ['big.c', 'x'.repeat(90) .concat('\n').repeat(400)]]), omitted: new Set()}
+  const read = ['read_file', {path: 'big.c'}]
+  const {requests} = await run(P, [[read, read, read], [review([])]], {repo: big, maxContextTokens: 12000})
+  const replies = requests[1].body.messages.slice(-4).map(m => m.content)
+  assert.match(replies[2], /Reading budget used up/)
+  assert.match(replies[3], /Call submit_review now/)
+})
+
+test('renamed files are announced and read from their old path', async () => {
+  const asked = []
+  const {requests} = await run(P, [[['read_base_file', {path: 'src/run.c'}]], [review([])]], {
+    files: [{path: 'src/run.c', patch, previousPath: 'src/old.c'}],
+    readBaseFile: async path => { asked.push(path); return 'old\n' }
+  })
+  assert.deepEqual(asked, ['src/old.c'])
+  assert.match(requests[0].body.messages[1].content, /src\/run\.c \(renamed from src\/old\.c\)/)
+})
+
+test('a clipped long line can still be quoted, and reworded generic findings share a marker', async () => {
+  const long = `int table[] = {${'1, '.repeat(300)}};`
+  const repo = {files: new Map([...files, ['t.c', long]]), omitted: new Set()}
+  const make = problem => ({...finding, rule_id: 'MADE_UP', problem, support: [{path: 't.c', line: 1, quote: `${long.slice(0, 500)}…`}]})
+  const one = await run(P, [[review([make('first wording')])], [verdict('confirmed')]], {repo})
+  const two = await run(P, [[review([make('other words')])], [verdict('confirmed')]], {repo})
+  assert.match(one.result.findings[0].message, /OTHER_DEFECT/)
+  assert.ok(one.result.findings[0].message.includes(two.result.findings[0].marker))
+})
+
+test('rate limits honor Retry-After', async () => {
+  const waits = []
+  let calls = 0
+  const session = createAgentSession({
+    connection: {apiKey: 'k', apiBaseUrl: 'https://llm.example.com/v1', protocol: P}, model: 'm1', system: 's', tools: [],
+    maxOutputTokens: 100, retries: 2, rateLimitDelayMs: 20000, delay: async ms => { waits.push(ms) },
+    fetcher: async () => ++calls < 3
+      ? {ok: false, status: 429, headers: {get: () => calls === 1 ? '50' : null}, json: async () => ({})}
+      : {ok: true, status: 200, json: async () => wire[P]([])}
+  })
+  await session.next()
+  assert.deepEqual(waits, [50000, 20000])
+})

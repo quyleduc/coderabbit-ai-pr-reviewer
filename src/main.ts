@@ -43,6 +43,11 @@ async function buildContextProvider(): Promise<
 }
 
 async function run(): Promise<void> {
+  const reviewMode = getInput('review_mode') || 'fast'
+  if (reviewMode !== 'fast' && reviewMode !== 'deep') {
+    setFailed('review_mode must be fast or deep')
+    return
+  }
   const options: Options = new Options(
     getBooleanInput('debug'),
     getBooleanInput('disable_review'),
@@ -62,7 +67,10 @@ async function run(): Promise<void> {
     getInput('llm_base_url') || getInput('openai_base_url'),
     getInput('language'),
     getInput('llm_provider'),
-    getInput('llm_api_protocol')
+    getInput('llm_api_protocol'),
+    reviewMode,
+    getInput('deep_max_output_tokens'),
+    getInput('deep_context_tokens')
   )
 
   // print options
