@@ -58,7 +58,7 @@ jobs:
           SHADOW_ALLOW_CLOSED: ${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'coderabbit-model-only' }}
           LLM_PROVIDER: openrouter
           LLM_API_PROTOCOL: auto
-          LLM_MODEL: z-ai/glm-5.3:free
+          LLM_MODEL: nvidia/nemotron-3-ultra-550b-a55b:free
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: node --experimental-strip-types scripts/live-pr-shadow.mjs
       - name: Save validated shadow report
