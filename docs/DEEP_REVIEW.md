@@ -30,9 +30,10 @@ with:
 4. Each finding needs an added line with exact evidence, a trigger, an impact, and
    matching quotes for any other file it cites. Mismatches go back to the model
    twice, then only the bad findings are dropped.
-5. A fresh session gets the findings with their cited code and tries to disprove each
-   one, up to 4 turns. Rejected and low-confidence ones are not posted, and
-   code without a caller cannot be rated high. If
+5. When all files are done, a fresh session gets all findings with their cited code and
+   tries to disprove each one, up to 4 turns. Rejected, repeated and low-confidence ones
+   are dropped. Minor ones, and ones nothing in the repository can set off, are only
+   listed in the summary. Code without a caller cannot be rated high. If
    this step fails, findings are posted with a "Not independently verified" note.
 6. Up to 10 new findings are published, even when some files could not be reviewed.
    In that case the job fails and the comment lists the missing files.

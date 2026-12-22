@@ -287,8 +287,11 @@ test('mistral: notes stay inside tool results, thinking is replayed and the cach
 test('the verifier can lower a severity but not raise it, and the language is named', async () => {
   const judge = severity => ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', severity, reason: 'x'}]}]
   const lowered = await run(P, [[review()], [judge('low')]])
-  assert.equal(lowered.result.findings[0].severity, 'low')
-  assert.match(lowered.result.findings[0].message, /^\*\*LOW \//)
+  assert.deepEqual(lowered.result.findings, [])
+  assert.match(lowered.result.minor[0], /^src\/run\.c:2: get_config can return NULL/)
+  assert.doesNotMatch(lowered.result.minor[0], /@someone/)
+  const medium = await run(P, [[review()], [judge('medium')]])
+  assert.equal(medium.result.findings[0].severity, 'medium')
   assert.match(lowered.requests[0].body.messages[1].content, /in Vietnamese \(vi\), whatever language[^]*$/)
   const raised = await run(P, [[review([{...finding, severity: 'medium'}])], [judge('high')]])
   assert.equal(raised.result.findings[0].severity, 'medium')
@@ -373,7 +376,7 @@ test('only three turns may read, however few calls each one has', async () => {
 
 test('a session may report a changed file of another batch, and usage adds up', async () => {
   const big = {path: 'src/big.c', patch: '@@ -0,0 +1,1000 @@\n' + Array.from({length: 1000}, (_, i) => `+int v${i};`).join('\n')}
-  const {result, requests} = await run(P, [[review()], [review()], [verdict('confirmed')], [verdict('confirmed')]], {
+  const {result, requests} = await run(P, [[review()], [review([finding, {...finding, rule_id: 'LOGIC_ERROR'}])], [['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed'}, {id: 2, verdict: 'confirmed', duplicate_of: 1}]}]]], {
     files: [{path: 'src/run.c', patch}, big], maxContextTokens: big.patch.length + 50
   })
   // Both sessions start before either is verified.
@@ -381,5 +384,16 @@ test('a session may report a changed file of another batch, and usage adds up', 
   assert.equal(result.findings.length, 1)
   assert.equal(result.invalid, 0)
   assert.deepEqual(result.reviewedFiles, ['src/run.c', 'src/big.c'])
-  assert.equal(result.usage.requests, 4)
+  assert.equal(result.rejected, 1)
+  assert.equal(result.usage.requests, 3)
+})
+
+test('a finding that nothing can set off becomes a minor point, and hides no worse one', async () => {
+  const other = {...finding, rule_id: 'LOGIC_ERROR'}
+  const judge = ['submit_verdicts', {verdicts: [
+    {id: 1, verdict: 'confirmed', severity: 'high', reached_by: 'Nothing in the repository'},
+    {id: 2, verdict: 'confirmed', severity: 'medium', reached_by: 'src/run.c:2', duplicate_of: 1}]}]
+  const {result} = await run(P, [[review([finding, other])], [judge]])
+  assert.equal(result.minor.length, 1)
+  assert.match(result.findings[0].message, /MEDIUM \/ LOGIC_ERROR/)
 })

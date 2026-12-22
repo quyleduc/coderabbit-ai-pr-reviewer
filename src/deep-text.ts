@@ -10,11 +10,15 @@ export function plainText(value: string): string {
 }
 
 /** Bounded so that huge PRs stay under GitHub's comment size limit. */
-export function listSection(title: string, rows: readonly string[]): string {
+export function listSection(
+  title: string,
+  rows: readonly string[],
+  maxChars = MAX_ROW_CHARS
+): string {
   if (rows.length === 0) return ''
   const shown = rows
     .slice(0, MAX_ROWS)
-    .map(row => plainText(row.replace(/[\r\n`]/g, ' ').slice(0, MAX_ROW_CHARS)))
+    .map(row => plainText(row.replace(/[\r\n`]/g, ' ').slice(0, maxChars)))
   if (rows.length > MAX_ROWS) shown.push(`and ${rows.length - MAX_ROWS} more`)
   return `\n<details>\n<summary>${title} (${
     rows.length

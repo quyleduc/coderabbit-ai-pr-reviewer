@@ -82058,6 +82058,7 @@ var rule_catalog = __nccwpck_require__(2948);
 const MAX_BATCH_CHARS = 120000;
 const MAX_BATCHES = 6;
 const PARALLEL_BATCHES = 3;
+const MAX_VERIFY_FINDINGS = 16;
 const MAX_FINDINGS_PER_BATCH = 50;
 // The prompt already holds the usual lookups, so few turns are needed.
 const REVIEW_TURNS = 8;
@@ -82185,6 +82186,8 @@ const SUBMIT_VERDICTS = {
                 confidence: integer('0-100: 90+ traced end to end in code, 70 very likely, 50 plausible but a step is assumed'),
                 // eslint-disable-next-line camelcase
                 duplicate_of: integer('Number of an earlier finding that the same fix would solve, else 0'),
+                // eslint-disable-next-line camelcase
+                reached_by: deep_review_text('path:line in this repository, or the everyday outside event, that sets it off; "nothing" if it needs values or calls that do not occur here'),
                 reason: deep_review_text('The code that decides it')
             })
         }
@@ -82241,7 +82244,7 @@ function verifySystem() {
 
 ${UNTRUSTED}
 
-Try to disprove each finding. The cited code, its callers and definitions are in the prompt; judge from them, and use tools only if something decisive is missing, with all calls in one turn. Look for a guard, type, contract or unreachable path that makes the trigger impossible. If the trigger is malformed, oversized or out-of-range data, follow the value back to where it enters the program: reject the finding if a check there stops it. Compare with the base version when the claim is about changed behavior.
+Try to disprove each finding. The cited code, its callers and definitions are in the prompt; judge from them, and use tools only if something decisive is missing, with all calls in one turn. Look for a guard, type, contract or unreachable path that makes the trigger impossible. If the trigger is malformed, oversized or out-of-range data, follow the value back to where it enters the program: reject the finding if a check there stops it. If the claim rests on a size, sum, count or time, work it out with the real limits in the code before you believe it. Compare with the base version when the claim is about changed behavior.
 
 Verdict "confirmed": you traced the trigger to the impact in the code. Verdict "rejected": the code contradicts it, the trigger cannot happen, the PR did not cause it, it repeats another finding, or it is only a style matter or a guess. Do not confirm a finding just because its description is accurate.
 
@@ -82567,6 +82570,7 @@ function readUnseen(path, content, from, to, shown) {
 const emptyResult = () => ({
     summaries: [],
     findings: [],
+    minor: [],
     rejected: 0,
     invalid: 0,
     checks: [],
@@ -82749,7 +82753,6 @@ async function runDeepReview(input) {
             batch.some(file => isRuntimeCode(file.path))) {
             submissions.push(await review('failure'));
         }
-        const candidates = [];
         for (const [index, submission] of submissions.entries()) {
             if (submission === undefined)
                 continue;
@@ -82758,17 +82761,14 @@ async function runDeepReview(input) {
             if (submission.summary && index === 0) {
                 result.summaries.push(submission.summary);
             }
-            for (const item of submission.candidates) {
-                // Same line and rule is the same defect; the verifier merges the rest.
-                const known = candidates.some(other => other.path === item.path &&
-                    other.line === item.line &&
-                    other.ruleId === item.ruleId);
-                if (!known)
-                    candidates.push(item);
-            }
         }
-        if (candidates.length === 0)
-            return result;
+        return {
+            result,
+            candidates: submissions.flatMap(submission => submission?.candidates ?? [])
+        };
+    };
+    const verify = async (candidates) => {
+        const result = emptyResult();
         let verdicts = new Map();
         const seenByVerifier = new ShownCode();
         try {
@@ -82789,7 +82789,8 @@ async function runDeepReview(input) {
                                 confirmed: entry.verdict === 'confirmed',
                                 confidence: Number(entry.confidence ?? 100),
                                 duplicateOf: Number(entry.duplicate_of ?? 0),
-                                severity: entry.severity
+                                severity: entry.severity,
+                                unreached: /^\W*(?:nothing|none|n\/a|không)\b/i.test(String(entry.reached_by ?? ''))
                             });
                         }
                     }
@@ -82819,20 +82820,29 @@ async function runDeepReview(input) {
         catch (error) {
             log(`Finding verification failed: ${error.message}`);
         }
-        const published = new Set();
+        const published = new Map();
         for (const [index, item] of candidates.entries()) {
             const verdict = verdicts.get(index + 1);
-            // Only a finding that is itself published can stand in for this one.
             if (verdict &&
-                (!verdict.confirmed ||
-                    verdict.confidence < MIN_CONFIDENCE ||
-                    published.has(verdict.duplicateOf))) {
+                (!verdict.confirmed || verdict.confidence < MIN_CONFIDENCE)) {
                 result.rejected++;
                 continue;
             }
-            published.add(index + 1);
             // The verifier may only lower a severity, never raise it.
-            const judged = SEVERITIES.find(level => level === verdict?.severity || level === item.severity) ?? item.severity;
+            const judged = verdict?.unreached
+                ? 'low'
+                : SEVERITIES.find(level => level === verdict?.severity || level === item.severity) ?? item.severity;
+            // Only a finding that is itself published can stand in for this one.
+            const original = published.get(verdict?.duplicateOf ?? 0);
+            if (original && (original !== 'low' || judged === 'low')) {
+                result.rejected++;
+                continue;
+            }
+            published.set(index + 1, judged);
+            if (judged === 'low') {
+                result.minor.push(`${item.path}:${item.line}: ${item.problem}`);
+                continue;
+            }
             // Models overrate code that nothing calls; that much can be checked.
             const unused = judged === 'high' && hasCaller(repo, item.path, item.line) === false;
             result.findings.push(formatFinding({ ...item, severity: unused ? 'medium' : judged }, verdict !== undefined, unused));
@@ -82847,16 +82857,21 @@ async function runDeepReview(input) {
             done[next[0]] = await reviewBatch(next[1]);
         }
     }));
-    for (const part of done) {
+    // Sessions reach the same defect from different sides, so all findings are
+    // judged together. Same line and rule needs no model to be a repetition.
+    const unique = new Map();
+    for (const item of done.flatMap(part => part.candidates)) {
+        const key = JSON.stringify([item.path, item.line, item.ruleId]);
+        if (!unique.has(key))
+            unique.set(key, item);
+    }
+    const all = [...unique.values()];
+    const groups = Array.from({ length: Math.ceil(all.length / MAX_VERIFY_FINDINGS) }, (_, index) => all.slice(index * MAX_VERIFY_FINDINGS, (index + 1) * MAX_VERIFY_FINDINGS));
+    const judged = await Promise.all(groups.map(verify));
+    for (const part of [...done.map(item => item.result), ...judged]) {
         total.summaries.push(...part.summaries);
-        for (const finding of part.findings) {
-            // Two batches may reach the same defect through shared code.
-            const known = total.findings.some(other => other.path === finding.path &&
-                other.startLine === finding.startLine &&
-                other.message.split('\n', 1)[0] === finding.message.split('\n', 1)[0]);
-            if (!known)
-                total.findings.push(finding);
-        }
+        total.findings.push(...part.findings);
+        total.minor.push(...part.minor);
         total.rejected += part.rejected;
         total.invalid += part.invalid;
         total.checks.push(...part.checks);
@@ -82880,12 +82895,12 @@ function plainText(value) {
     return value.replace(/</g, '&lt;').replace(/-->/g, '--&gt;');
 }
 /** Bounded so that huge PRs stay under GitHub's comment size limit. */
-function listSection(title, rows) {
+function listSection(title, rows, maxChars = MAX_ROW_CHARS) {
     if (rows.length === 0)
         return '';
     const shown = rows
         .slice(0, MAX_ROWS)
-        .map(row => plainText(row.replace(/[\r\n`]/g, ' ').slice(0, MAX_ROW_CHARS)));
+        .map(row => plainText(row.replace(/[\r\n`]/g, ' ').slice(0, maxChars)));
     if (rows.length > MAX_ROWS)
         shown.push(`and ${rows.length - MAX_ROWS} more`);
     return `\n<details>\n<summary>${title} (${rows.length})</summary>\n\n* ${shown.join('\n* ')}\n\n</details>`;
@@ -83045,6 +83060,7 @@ async function deepReview(commenter, options, job) {
         `* Rejected on verification: ${result.rejected}`,
         result.invalid > 0 ? `* Dropped, no source match: ${result.invalid}` : '',
         omitted > 0 ? `* Over the limit of ${MAX_DEEP_FINDINGS}: ${omitted}` : '',
+        listSection('Minor points, not posted as comments', result.minor, 400),
         listSection('Files reviewed', result.reviewedFiles),
         listSection('Files not fully reviewed', incomplete),
         listSection('Files without a text change', input.noTextChange),

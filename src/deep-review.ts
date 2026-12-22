@@ -45,6 +45,7 @@ import {canonicalizeRuleId, renderReviewRuleCatalog} from './rule-catalog.ts'
 const MAX_BATCH_CHARS = 120000
 const MAX_BATCHES = 6
 const PARALLEL_BATCHES = 3
+const MAX_VERIFY_FINDINGS = 16
 const MAX_FINDINGS_PER_BATCH = 50
 // The prompt already holds the usual lookups, so few turns are needed.
 const REVIEW_TURNS = 8
@@ -109,6 +110,8 @@ interface Verdict {
   confirmed: boolean
   confidence: number
   duplicateOf: number
+  /** Nothing in the repository sets it off. */
+  unreached: boolean
   severity: unknown
 }
 
@@ -141,6 +144,8 @@ interface Candidate {
 export interface DeepReviewResult {
   summaries: string[]
   findings: DeepFinding[]
+  /** Real but minor or unreachable today; listed, not posted as comments. */
+  minor: string[]
   rejected: number
   /** Findings that never matched the source and were dropped. */
   invalid: number
@@ -288,6 +293,10 @@ const SUBMIT_VERDICTS: ToolSpec = {
         duplicate_of: integer(
           'Number of an earlier finding that the same fix would solve, else 0'
         ),
+        // eslint-disable-next-line camelcase
+        reached_by: text(
+          'path:line in this repository, or the everyday outside event, that sets it off; "nothing" if it needs values or calls that do not occur here'
+        ),
         reason: text('The code that decides it')
       })
     }
@@ -352,7 +361,7 @@ function verifySystem(): string {
 
 ${UNTRUSTED}
 
-Try to disprove each finding. The cited code, its callers and definitions are in the prompt; judge from them, and use tools only if something decisive is missing, with all calls in one turn. Look for a guard, type, contract or unreachable path that makes the trigger impossible. If the trigger is malformed, oversized or out-of-range data, follow the value back to where it enters the program: reject the finding if a check there stops it. Compare with the base version when the claim is about changed behavior.
+Try to disprove each finding. The cited code, its callers and definitions are in the prompt; judge from them, and use tools only if something decisive is missing, with all calls in one turn. Look for a guard, type, contract or unreachable path that makes the trigger impossible. If the trigger is malformed, oversized or out-of-range data, follow the value back to where it enters the program: reject the finding if a check there stops it. If the claim rests on a size, sum, count or time, work it out with the real limits in the code before you believe it. Compare with the base version when the claim is about changed behavior.
 
 Verdict "confirmed": you traced the trigger to the impact in the code. Verdict "rejected": the code contradicts it, the trigger cannot happen, the PR did not cause it, it repeats another finding, or it is only a style matter or a guess. Do not confirm a finding just because its description is accurate.
 
@@ -778,6 +787,7 @@ function readUnseen(
 const emptyResult = (): DeepReviewResult => ({
   summaries: [],
   findings: [],
+  minor: [],
   rejected: 0,
   invalid: 0,
   checks: [],
@@ -861,7 +871,7 @@ export async function runDeepReview(
   )
   const reviewBatch = async (
     batch: readonly DeepFile[]
-  ): Promise<DeepReviewResult> => {
+  ): Promise<{result: DeepReviewResult; candidates: Candidate[]}> => {
     const result = emptyResult()
     let corrections = 0
     let latest: Submission | undefined
@@ -986,7 +996,6 @@ export async function runDeepReview(
     ) {
       submissions.push(await review('failure'))
     }
-    const candidates: Candidate[] = []
     for (const [index, submission] of submissions.entries()) {
       if (submission === undefined) continue
       result.invalid += submission.invalid
@@ -994,18 +1003,19 @@ export async function runDeepReview(
       if (submission.summary && index === 0) {
         result.summaries.push(submission.summary)
       }
-      for (const item of submission.candidates) {
-        // Same line and rule is the same defect; the verifier merges the rest.
-        const known = candidates.some(
-          other =>
-            other.path === item.path &&
-            other.line === item.line &&
-            other.ruleId === item.ruleId
-        )
-        if (!known) candidates.push(item)
-      }
     }
-    if (candidates.length === 0) return result
+    return {
+      result,
+      candidates: submissions.flatMap(
+        submission => submission?.candidates ?? []
+      )
+    }
+  }
+
+  const verify = async (
+    candidates: readonly Candidate[]
+  ): Promise<DeepReviewResult> => {
+    const result = emptyResult()
 
     let verdicts = new Map<number, Verdict>()
     const seenByVerifier = new ShownCode()
@@ -1029,7 +1039,10 @@ export async function runDeepReview(
                 confirmed: entry.verdict === 'confirmed',
                 confidence: Number(entry.confidence ?? 100),
                 duplicateOf: Number(entry.duplicate_of ?? 0),
-                severity: entry.severity
+                severity: entry.severity,
+                unreached: /^\W*(?:nothing|none|n\/a|không)\b/i.test(
+                  String(entry.reached_by ?? '')
+                )
               })
             }
           }
@@ -1056,25 +1069,33 @@ export async function runDeepReview(
     } catch (error) {
       log(`Finding verification failed: ${(error as Error).message}`)
     }
-    const published = new Set<number>()
+    const published = new Map<number, string>()
     for (const [index, item] of candidates.entries()) {
       const verdict = verdicts.get(index + 1)
-      // Only a finding that is itself published can stand in for this one.
       if (
         verdict &&
-        (!verdict.confirmed ||
-          verdict.confidence < MIN_CONFIDENCE ||
-          published.has(verdict.duplicateOf))
+        (!verdict.confirmed || verdict.confidence < MIN_CONFIDENCE)
       ) {
         result.rejected++
         continue
       }
-      published.add(index + 1)
       // The verifier may only lower a severity, never raise it.
-      const judged =
-        SEVERITIES.find(
-          level => level === verdict?.severity || level === item.severity
-        ) ?? item.severity
+      const judged = verdict?.unreached
+        ? 'low'
+        : SEVERITIES.find(
+            level => level === verdict?.severity || level === item.severity
+          ) ?? item.severity
+      // Only a finding that is itself published can stand in for this one.
+      const original = published.get(verdict?.duplicateOf ?? 0)
+      if (original && (original !== 'low' || judged === 'low')) {
+        result.rejected++
+        continue
+      }
+      published.set(index + 1, judged)
+      if (judged === 'low') {
+        result.minor.push(`${item.path}:${item.line}: ${item.problem}`)
+        continue
+      }
       // Models overrate code that nothing calls; that much can be checked.
       const unused =
         judged === 'high' && hasCaller(repo, item.path, item.line) === false
@@ -1091,7 +1112,7 @@ export async function runDeepReview(
 
   // Batches are independent, so large PRs need not wait for one after another.
   const queue = [...batches.slice(0, MAX_BATCHES).entries()]
-  const done: DeepReviewResult[] = []
+  const done: Awaited<ReturnType<typeof reviewBatch>>[] = []
   await Promise.all(
     Array.from({length: PARALLEL_BATCHES}, async () => {
       for (let next = queue.shift(); next; next = queue.shift()) {
@@ -1099,18 +1120,24 @@ export async function runDeepReview(
       }
     })
   )
-  for (const part of done) {
+  // Sessions reach the same defect from different sides, so all findings are
+  // judged together. Same line and rule needs no model to be a repetition.
+  const unique = new Map<string, Candidate>()
+  for (const item of done.flatMap(part => part.candidates)) {
+    const key = JSON.stringify([item.path, item.line, item.ruleId])
+    if (!unique.has(key)) unique.set(key, item)
+  }
+  const all = [...unique.values()]
+  const groups = Array.from(
+    {length: Math.ceil(all.length / MAX_VERIFY_FINDINGS)},
+    (_, index) =>
+      all.slice(index * MAX_VERIFY_FINDINGS, (index + 1) * MAX_VERIFY_FINDINGS)
+  )
+  const judged = await Promise.all(groups.map(verify))
+  for (const part of [...done.map(item => item.result), ...judged]) {
     total.summaries.push(...part.summaries)
-    for (const finding of part.findings) {
-      // Two batches may reach the same defect through shared code.
-      const known = total.findings.some(
-        other =>
-          other.path === finding.path &&
-          other.startLine === finding.startLine &&
-          other.message.split('\n', 1)[0] === finding.message.split('\n', 1)[0]
-      )
-      if (!known) total.findings.push(finding)
-    }
+    total.findings.push(...part.findings)
+    total.minor.push(...part.minor)
     total.rejected += part.rejected
     total.invalid += part.invalid
     total.checks.push(...part.checks)

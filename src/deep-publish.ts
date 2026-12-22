@@ -198,6 +198,7 @@ export async function deepReview(
     `* Rejected on verification: ${result.rejected}`,
     result.invalid > 0 ? `* Dropped, no source match: ${result.invalid}` : '',
     omitted > 0 ? `* Over the limit of ${MAX_DEEP_FINDINGS}: ${omitted}` : '',
+    listSection('Minor points, not posted as comments', result.minor, 400),
     listSection('Files reviewed', result.reviewedFiles),
     listSection('Files not fully reviewed', incomplete),
     listSection('Files without a text change', input.noTextChange),

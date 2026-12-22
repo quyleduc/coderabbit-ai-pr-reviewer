@@ -96,8 +96,9 @@ if (env.SHOW_CHECKS) console.log('\nChecks:\n' + result.checks.join('\n'))
 for (const finding of result.findings) {
   console.log(`\n--- ${finding.path}:${finding.startLine}\n${finding.message}`)
 }
+for (const point of result.minor) console.log(`minor: ${point}`)
 console.log('\n' + JSON.stringify({
-  findings: result.findings.length, rejected: result.rejected, invalid: result.invalid,
+  findings: result.findings.length, minor: result.minor.length, rejected: result.rejected, invalid: result.invalid,
   reviewed: result.reviewedFiles.length, noTextChange: input.noTextChange, dataTables: input.dataTables,
   incomplete: [...input.incomplete, ...result.incomplete], turns, usage: result.usage
 }, null, 2))
