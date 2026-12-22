@@ -7,7 +7,7 @@ calling over **OpenAI Chat Completions**, **OpenAI Responses** or **Anthropic Me
 ```yaml
 with:
   review_mode: 'deep'
-  llm_provider: 'openai-compatible' # or anthropic, openai, openrouter, freemodel
+  llm_provider: 'openai-compatible' # or anthropic, openai, openrouter, freemodel, mistral
   llm_base_url: 'https://your-gateway.example.com/v1'
   openai_heavy_model: 'your-model-id' # the only model deep mode uses
   deep_context_tokens: '128000' # context window of that model

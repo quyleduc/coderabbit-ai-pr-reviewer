@@ -74851,6 +74851,7 @@ const defaultBaseUrls = {
     openai: 'https://api.openai.com/v1',
     openrouter: 'https://openrouter.ai/api/v1',
     freemodel: 'https://freemodel.in/v1',
+    mistral: 'https://api.mistral.ai/v1',
     anthropic: 'https://api.anthropic.com/v1',
     gemini: 'https://generativelanguage.googleapis.com/v1beta'
 };
@@ -74858,6 +74859,7 @@ const defaultProtocols = {
     openai: 'openai-responses',
     openrouter: 'openai-responses',
     freemodel: 'openai-chat-completions',
+    mistral: 'openai-chat-completions',
     anthropic: 'anthropic-messages',
     gemini: 'gemini-generate-content',
     'openai-compatible': 'openai-chat-completions'
@@ -74941,6 +74943,7 @@ function resolveLlmConnection(provider, environment, baseUrl = '', requestedProt
         freemodel: 'FREEMODEL_API_KEY',
         anthropic: 'ANTHROPIC_API_KEY',
         gemini: 'GEMINI_API_KEY',
+        mistral: 'MISTRAL_API_KEY',
         'openai-compatible': 'LLM_API_KEY'
     };
     const providerKey = environment[keyName[provider]]?.trim();
@@ -80302,9 +80305,17 @@ function pLimit(concurrency) {
 
 // EXTERNAL MODULE: ./lib/commenter.js + 1 modules
 var lib_commenter = __nccwpck_require__(6676);
+// EXTERNAL MODULE: external "node:crypto"
+var external_node_crypto_ = __nccwpck_require__(7598);
 // EXTERNAL MODULE: ./lib/llm-adapters.js + 1 modules
 var llm_adapters = __nccwpck_require__(5736);
 ;// CONCATENATED MODULE: ./lib/agent-llm.js
+/**
+ * Provider-neutral tool-calling session for the deep reviewer: OpenAI Chat
+ * Completions, OpenAI Responses and Anthropic Messages. History is append-only so provider prompt
+ * caches and reasoning blocks stay valid.
+ */
+
 // eslint-disable-next-line import/extensions
 
 function record(value) {
@@ -80427,20 +80438,29 @@ function openAiSession(options) {
     // OpenAI reasoning models reject max_tokens; most compatible servers only
     // know max_tokens.
     const limitField = base.hostname === 'api.openai.com' ? 'max_completion_tokens' : 'max_tokens';
+    const isMistral = base.hostname === 'api.mistral.ai';
+    const toolNames = new Map();
+    let cacheKey;
     return {
         addUser(text) {
             messages.push({ role: 'user', content: text });
         },
         addToolResults(results, note) {
-            for (const result of results) {
+            for (const [index, result] of results.entries()) {
+                const content = result.isError
+                    ? `ERROR: ${result.content}`
+                    : result.content;
+                // Mistral documents no user turn directly after tool results.
+                const inline = isMistral && note && index === results.length - 1;
                 messages.push({
                     role: 'tool',
+                    ...(isMistral ? { name: toolNames.get(result.id) } : {}),
                     // eslint-disable-next-line camelcase
                     tool_call_id: result.id,
-                    content: result.isError ? `ERROR: ${result.content}` : result.content
+                    content: inline ? `${content}\n\n[${note}]` : content
                 });
             }
-            if (note)
+            if (note && !isMistral)
                 messages.push({ role: 'user', content: note });
         },
         async next() {
@@ -80451,8 +80471,14 @@ function openAiSession(options) {
             if (options.connection.apiOrg) {
                 headers['openai-organization'] = options.connection.apiOrg;
             }
+            // Same key for every turn of this session; a hash reveals no content.
+            cacheKey ??= (0,external_node_crypto_.createHash)('sha256')
+                .update(JSON.stringify(messages))
+                .digest('hex');
             const body = {
                 model: options.model,
+                // eslint-disable-next-line camelcase
+                ...(isMistral ? { prompt_cache_key: cacheKey } : {}),
                 [limitField]: options.maxOutputTokens,
                 tools: options.tools.map(tool => ({
                     type: 'function',
@@ -80486,7 +80512,11 @@ function openAiSession(options) {
                 const rawCalls = Array.isArray(message.tool_calls)
                     ? message.tool_calls
                     : [];
-                if (choice?.finish_reason === 'length')
+                if (choice?.finish_reason === 'error') {
+                    throw new Error('Chat Completions generation failed');
+                }
+                if (choice?.finish_reason === 'length' ||
+                    choice?.finish_reason === 'model_length')
                     turn.stop = 'truncated';
                 else if (choice?.finish_reason === 'content_filter')
                     turn.stop = 'refused';
@@ -80498,6 +80528,8 @@ function openAiSession(options) {
                         const fn = record(item?.function);
                         return callFrom(item?.id, fn?.name, parseArguments(fn?.arguments));
                     });
+                    for (const call of turn.calls)
+                        toolNames.set(call.id, call.name);
                 }
                 const echo = { role: 'assistant', content: message.content ?? '' };
                 // eslint-disable-next-line camelcase
@@ -81061,8 +81093,6 @@ async function collectDeepInput(request) {
     };
 }
 
-// EXTERNAL MODULE: external "node:crypto"
-var external_node_crypto_ = __nccwpck_require__(7598);
 ;// CONCATENATED MODULE: ./lib/agent-loop.js
 /** Pessimistic for source code, so the budget trips before the real limit. */
 const CHARS_PER_TOKEN = 3;

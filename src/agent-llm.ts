@@ -1,7 +1,9 @@
 /**
  * Provider-neutral tool-calling session for the deep reviewer: OpenAI Chat
- * Completions, OpenAI Responses and Anthropic Messages. History is append-only so provider prompt caches and reasoning blocks stay valid.
+ * Completions, OpenAI Responses and Anthropic Messages. History is append-only so provider prompt
+ * caches and reasoning blocks stay valid.
  */
+import {createHash} from 'node:crypto'
 // eslint-disable-next-line import/extensions
 import type {LlmConnection} from './llm-provider.ts'
 // eslint-disable-next-line import/extensions
@@ -200,20 +202,29 @@ function openAiSession(options: AgentSessionOptions): AgentSession {
   // know max_tokens.
   const limitField =
     base.hostname === 'api.openai.com' ? 'max_completion_tokens' : 'max_tokens'
+  const isMistral = base.hostname === 'api.mistral.ai'
+  const toolNames = new Map<string, string>()
+  let cacheKey: string | undefined
   return {
     addUser(text) {
       messages.push({role: 'user', content: text})
     },
     addToolResults(results, note) {
-      for (const result of results) {
+      for (const [index, result] of results.entries()) {
+        const content = result.isError
+          ? `ERROR: ${result.content}`
+          : result.content
+        // Mistral documents no user turn directly after tool results.
+        const inline = isMistral && note && index === results.length - 1
         messages.push({
           role: 'tool',
+          ...(isMistral ? {name: toolNames.get(result.id)} : {}),
           // eslint-disable-next-line camelcase
           tool_call_id: result.id,
-          content: result.isError ? `ERROR: ${result.content}` : result.content
+          content: inline ? `${content}\n\n[${note}]` : content
         })
       }
-      if (note) messages.push({role: 'user', content: note})
+      if (note && !isMistral) messages.push({role: 'user', content: note})
     },
     async next() {
       const headers: Record<string, string> = {
@@ -223,8 +234,14 @@ function openAiSession(options: AgentSessionOptions): AgentSession {
       if (options.connection.apiOrg) {
         headers['openai-organization'] = options.connection.apiOrg
       }
+      // Same key for every turn of this session; a hash reveals no content.
+      cacheKey ??= createHash('sha256')
+        .update(JSON.stringify(messages))
+        .digest('hex')
       const body = {
         model: options.model,
+        // eslint-disable-next-line camelcase
+        ...(isMistral ? {prompt_cache_key: cacheKey} : {}),
         [limitField]: options.maxOutputTokens,
         tools: options.tools.map(tool => ({
           type: 'function',
@@ -260,7 +277,14 @@ function openAiSession(options: AgentSessionOptions): AgentSession {
         const rawCalls = Array.isArray(message.tool_calls)
           ? message.tool_calls
           : []
-        if (choice?.finish_reason === 'length') turn.stop = 'truncated'
+        if (choice?.finish_reason === 'error') {
+          throw new Error('Chat Completions generation failed')
+        }
+        if (
+          choice?.finish_reason === 'length' ||
+          choice?.finish_reason === 'model_length'
+        )
+          turn.stop = 'truncated'
         else if (choice?.finish_reason === 'content_filter')
           turn.stop = 'refused'
         else if (rawCalls.length > 0) {
@@ -271,6 +295,7 @@ function openAiSession(options: AgentSessionOptions): AgentSession {
             const fn = record(item?.function)
             return callFrom(item?.id, fn?.name, parseArguments(fn?.arguments))
           })
+          for (const call of turn.calls) toolNames.set(call.id, call.name)
         }
         const echo: Json = {role: 'assistant', content: message.content ?? ''}
         // eslint-disable-next-line camelcase

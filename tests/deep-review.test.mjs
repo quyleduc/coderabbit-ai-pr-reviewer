@@ -223,3 +223,28 @@ test('rate limits honor Retry-After', async () => {
   await session.next()
   assert.deepEqual(waits, [50000, 20000])
 })
+
+test('mistral: notes stay inside tool results, thinking is replayed and the cache key is stable', async () => {
+  const bodies = []
+  const chunks = [{type: 'thinking', thinking: [{type: 'text', text: 'hm'}]}, {type: 'text', text: 'ok'}]
+  const session = createAgentSession({
+    connection: {apiKey: 'k', apiBaseUrl: 'https://api.mistral.ai/v1', protocol: P}, model: 'mistral-large-latest',
+    system: 's', tools: [], maxOutputTokens: 100, retries: 0,
+    fetcher: async (url, init) => {
+      bodies.push({url, ...JSON.parse(init.body)})
+      return {ok: true, status: 200, json: async () => ({choices: [{finish_reason: 'tool_calls', message: {role: 'assistant',
+        content: chunks, tool_calls: [{id: 'D681PevKs', function: {name: 'grep', arguments: '{"query":"x"}'}}]}}]})}
+    }
+  })
+  session.addUser('u')
+  const turn = await session.next()
+  assert.deepEqual(turn.calls, [{id: 'D681PevKs', name: 'grep', input: {query: 'x'}}])
+  session.addToolResults([{id: 'D681PevKs', content: 'hit', isError: false}], 'Submit now.')
+  await session.next()
+  assert.equal(bodies[1].url, 'https://api.mistral.ai/v1/chat/completions')
+  assert.deepEqual(bodies[1].messages[2].content, chunks)
+  assert.deepEqual(bodies[1].messages[3], {role: 'tool', name: 'grep', tool_call_id: 'D681PevKs', content: 'hit\n\n[Submit now.]'})
+  assert.equal(bodies[1].messages.length, 4)
+  assert.match(bodies[0].prompt_cache_key, /^[0-9a-f]{64}$/)
+  assert.equal(bodies[0].prompt_cache_key, bodies[1].prompt_cache_key)
+})

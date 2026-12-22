@@ -175,3 +175,12 @@ test('action, production bot and trusted workflows explicitly wire OpenRouter an
   assert.match(read('scripts/controlled-model-eval.mjs'), /LLM_PROVIDER/)
   assert.match(read('scripts/live-pr-acceptance.mjs'), /LLM_PROVIDER/)
 })
+
+test('Mistral uses its own key and a fixed endpoint', () => {
+  const keys = {...env, MISTRAL_API_KEY: 'mistral-secret'}
+  assert.deepEqual(resolveLlmConnection('mistral', keys), {
+    apiKey: 'mistral-secret', apiBaseUrl: 'https://api.mistral.ai/v1', protocol: 'openai-chat-completions'
+  })
+  assert.throws(() => resolveLlmConnection('mistral', keys, 'https://other.example.com/v1'), /fixed endpoint/)
+  assert.throws(() => resolveLlmConnection('mistral', {...env, LLM_API_KEY: 'x'}), /Missing mistral/)
+})
