@@ -60,7 +60,8 @@ export async function runShadowDeep({repository, token, pr, files, connection, m
     title: pr.title ?? '', description: pr.body ?? '', files: input.files,
     unreviewable: [...input.noTextChange, ...input.dataTables, ...input.incomplete],
     repo: input.repo, readBaseFile: input.readBaseFile, guidelines: input.guidelines,
-    language: 'en-US', passes: 2,
+    // One pass found as much as two in trials and needs a third fewer requests.
+    language: 'en-US', passes: 1,
     maxContextTokens: CONTEXT_TOKENS - MAX_OUTPUT_TOKENS - 8000,
     createSession: (system, tools) => {
       const session = createAgentSession({
