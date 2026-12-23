@@ -29,6 +29,7 @@ for (const protocol of ['auto', 'openai-chat-completions']) {
     const replayed = sent[1].body.messages.find(m => m.role === 'assistant').tool_calls
     assert.deepEqual(replayed.map(c => c.extra_content.google.thought_signature), ['sig-1', 'sig-2'])
     assert.equal(replayed[1].function.arguments, '{}')
+    assert.equal(sent[0].body.reasoning_effort, 'high')
   })
 }
 

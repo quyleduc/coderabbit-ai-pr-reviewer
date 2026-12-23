@@ -84,13 +84,14 @@ env:
   GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 with:
   llm_provider: gemini
-  openai_heavy_model: gemini-3.8-flash
-  openai_light_model: gemini-3.8-flash
+  openai_heavy_model: gemini-3-flash-preview
+  openai_light_model: gemini-3-flash-preview
 ```
 
 Deep review uses Google's OpenAI-compatible endpoint with the same key; no other
-setting is needed. In December 2026 `gemini-3.8-flash` has a free tier. Its limits are
-shown only in [AI Studio](https://aistudio.google.com/rate-limit). Google uses free-tier
+setting is needed. In December 2026 `gemini-3-flash-preview`, `gemini-3.6-flash` and
+`gemini-3.8-flash` have a free tier; the newer two were often overloaded (HTTP 503)
+when tested. Limits are shown in [AI Studio](https://aistudio.google.com/rate-limit). Google uses free-tier
 content to improve its products, so do not use the free tier on private code.
 
 ## FreeModel configuration

@@ -1621,7 +1621,7 @@ extractText) {
                 attempt < retries) {
                 const backoff = Math.min(1000 * 2 ** attempt, 10000);
                 const asked = Number(response.headers?.get?.('retry-after')) * 1000;
-                await delay(response.status !== 429
+                await delay(response.status !== 429 && response.status !== 503
                     ? backoff
                     : asked > 0
                         ? Math.min(Math.max(asked, backoff), 120000)
@@ -4262,6 +4262,8 @@ function openAiSession(options) {
     // know max_tokens.
     const limitField = base.hostname === 'api.openai.com' ? 'max_completion_tokens' : 'max_tokens';
     const isMistral = base.hostname === 'api.mistral.ai';
+    // Small Gemini models barely think by default and then miss plain bugs.
+    const isGoogle = base.hostname === 'generativelanguage.googleapis.com';
     const toolNames = new Map();
     let cacheKey;
     return {
@@ -4309,6 +4311,8 @@ function openAiSession(options) {
                 // eslint-disable-next-line camelcase
                 ...(isMistral ? { prompt_cache_key: cacheKey } : {}),
                 [limitField]: options.maxOutputTokens,
+                // eslint-disable-next-line camelcase
+                ...(isGoogle ? { reasoning_effort: 'high' } : {}),
                 tools: options.tools.map(tool => ({
                     type: 'function',
                     function: {
@@ -5791,7 +5795,8 @@ const MAX_VERIFY_FINDINGS = 16;
 const MAX_FINDINGS_PER_BATCH = 50;
 // The prompt already holds the usual lookups, so few turns are needed.
 const REVIEW_TURNS = 8;
-const VERIFY_TURNS = 4;
+// Room to read again after a verdict came back without proof.
+const VERIFY_TURNS = 6;
 const REVIEW_READ_TURNS = 3;
 /** Below this the verifier itself says that a step was assumed. */
 const MIN_CONFIDENCE = 70;

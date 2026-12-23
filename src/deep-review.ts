@@ -52,7 +52,8 @@ const MAX_VERIFY_FINDINGS = 16
 const MAX_FINDINGS_PER_BATCH = 50
 // The prompt already holds the usual lookups, so few turns are needed.
 const REVIEW_TURNS = 8
-const VERIFY_TURNS = 4
+// Room to read again after a verdict came back without proof.
+const VERIFY_TURNS = 6
 const REVIEW_READ_TURNS = 3
 /** Below this the verifier itself says that a step was assumed. */
 const MIN_CONFIDENCE = 70
