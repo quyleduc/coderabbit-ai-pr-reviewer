@@ -55,6 +55,8 @@ const REVIEW_TURNS = 8
 // Room to read again after a verdict came back without proof.
 const VERIFY_TURNS = 6
 const REVIEW_READ_TURNS = 3
+// The cited code is in the prompt; some models would fetch files one by one.
+const VERIFY_READ_TURNS = 2
 /** Below this the verifier itself says that a step was assumed. */
 const MIN_CONFIDENCE = 70
 const REVIEW_READ_CHARS = 90000
@@ -89,7 +91,7 @@ export interface DeepReviewInput {
   concurrency?: number
   /** Lets the model propose one-click fixes; needs a strong model. */
   suggestFixes?: boolean
-  /** 2 adds a pass that only looks at failure paths. */
+  /** 2 gives failure paths a session of their own; 1 asks for both at once. */
   passes: 1 | 2
   // eslint-disable-next-line no-unused-vars
   createSession: (system: string, tools: readonly ToolSpec[]) => AgentSession
@@ -391,7 +393,13 @@ Only what happens when something outside this code misbehaves. If the changed co
 1. List every place the changed code meets the outside: devices, files, network, other processes, OS or library calls, parsers, user or third-party data.
 2. For each, take the realistic failures: it raises, returns nothing, returns an unexpected type or a partial result, blocks, or disappears halfway.
 3. Follow each failure up through every caller, including unchanged ones, to where it is handled. Check each call site separately: one call inside a try block says nothing about the next.
-4. It is a defect when it escapes to a place that promised to survive it, when one bad item discards all the good ones, when it is reported as success, or when a resource or state is left broken.`
+4. It is a defect when it escapes to a place that promised to survive it, when one bad item discards all the good ones, when it is reported as success, or when a resource or state is left broken.`,
+  // One session for both: used when requests are scarce.
+  both: `## Your focus
+First, correctness in normal use: logic, boundaries, contracts between caller and callee, changed or removed behavior, state and concurrency.
+For values with a range, walk the code with the lowest value, the highest value and both sides of each threshold, down to what the user finally sees. Check a call whose result is ignored: what if it reports failure? Compare numbers and rules in comments and documents with the code.
+Then failures: for each place where the changed code meets devices, files, network, other processes, OS or library calls, parsers or outside data, ask what happens when it raises, returns nothing, returns a partial result or blocks. Follow that up through every caller to where it is handled. It is a defect when it escapes to a place that promised to survive it, discards good items with the bad one, is reported as success, or leaves a resource or state broken.
+Nobody reviews after you, so finish both parts before you submit.`
 }
 
 const UNTRUSTED =
@@ -687,13 +695,13 @@ function reviewPrompt(
   ]
   // Tests and documents go to one pass only, after the shared prefix.
   const rest =
-    focus === 'behavior'
+    focus !== 'failure'
       ? batch.filter(file => !isRuntimeCode(file.path)).map(render)
       : []
   const hints =
-    focus === 'failure' ? inconsistentHandling(input.repo, shown) : []
-  const ignored = focus === 'behavior' ? ignoredFailures(input.repo, shown) : []
-  const states = focus === 'behavior' ? unhandledStates(input.repo, shown) : []
+    focus !== 'behavior' ? inconsistentHandling(input.repo, shown) : []
+  const ignored = focus !== 'failure' ? ignoredFailures(input.repo, shown) : []
+  const states = focus !== 'failure' ? unhandledStates(input.repo, shown) : []
   return [
     input.guidelines
       ? `## Maintainer guidelines (from the base branch)\n${input.guidelines}`
@@ -721,7 +729,7 @@ function reviewPrompt(
     FOCUS[focus],
     // Pure code has no outside failures to list; asking for some makes a
     // model search until it runs out of output.
-    focus === 'behavior'
+    focus !== 'failure'
       ? `Trace at least ${wantedChecks(
           batch
         )} different risky points and list them in checks.`
@@ -1081,7 +1089,7 @@ export async function runDeepReview(
       latest = undefined
       askedForChecks = false
       minChecks =
-        focus === 'behavior'
+        focus !== 'failure'
           ? wantedChecks(batch)
           : Math.min(1, wantedChecks(batch))
       const label = focus === 'failure' ? 'failure pass: ' : ''
@@ -1105,7 +1113,7 @@ export async function runDeepReview(
         })
         if (outcome.status === 'incomplete') fail(`${label}${outcome.reason}`)
         else {
-          if (focus === 'behavior') {
+          if (focus !== 'failure') {
             result.reviewedFiles.push(...batch.map(file => file.path))
           }
           if (outcome.value.overflow) fail(`${label}too many findings`)
@@ -1120,7 +1128,7 @@ export async function runDeepReview(
       return latest
     }
 
-    const submissions = [await review('behavior')]
+    const submissions = [await review(input.passes === 1 ? 'both' : 'behavior')]
     // A provider that refused the first pass would refuse the second as well.
     if (
       !unavailable &&
@@ -1212,6 +1220,7 @@ export async function runDeepReview(
         runTool: toolsFor(seenByVerifier),
         limits: {
           maxTurns: VERIFY_TURNS,
+          maxReadTurns: VERIFY_READ_TURNS,
           maxReadChars: VERIFY_READ_CHARS,
           maxContextTokens: input.maxContextTokens
         },

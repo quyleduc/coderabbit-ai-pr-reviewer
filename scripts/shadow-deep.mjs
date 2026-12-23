@@ -5,7 +5,8 @@ import {resolveLlmConnection} from '../src/llm-provider.ts'
 import {classifyShadowFailure} from '../src/shadow-errors.ts'
 import {createGitHubReader} from './github-reader.mjs'
 
-const MAX_OUTPUT_TOKENS = 16000
+// Thinking counts too: Gemini often hit 16000 and had to answer again.
+const MAX_OUTPUT_TOKENS = 32000
 const CONTEXT_TOKENS = 128000
 
 /** Reads "provider=model,provider=model" and keeps the providers that have a key. */

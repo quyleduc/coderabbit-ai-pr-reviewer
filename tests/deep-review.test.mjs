@@ -554,3 +554,17 @@ test('the verifier has to work through the code before it decides', async () => 
   const tool = requests[1].body.tools.find(item => item.function.name === 'submit_verdicts')
   assert.deepEqual(Object.keys(tool.function.parameters.properties.verdicts.items.properties).slice(0, 5), ['id', 'trace', 'against', 'proof', 'verdict'])
 })
+
+test('one pass asks for normal logic and failures together', async () => {
+  const {requests} = await run(P, [[review([])]], {passes: 1})
+  const [prompt] = requests.map(r => r.body.messages[1].content)
+  assert.match(prompt, /correctness in normal use/)
+  assert.match(prompt, /returns a partial result or blocks/)
+})
+
+test('the verifier may read twice, then has to decide', async () => {
+  const read = line => ['read_file', {path: 'src/config.c', start_line: line, end_line: line}]
+  const {requests, result} = await run(P, [[review()], [read(1)], [read(2)], [read(3)], [verdict('confirmed')]])
+  assert.equal(result.findings.length, 1)
+  assert.match(requests[4].body.messages.filter(m => m.role === 'tool').at(-1).content, /Reading budget used up/)
+})

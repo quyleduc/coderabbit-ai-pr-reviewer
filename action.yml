@@ -164,8 +164,8 @@ inputs:
   deep_passes:
     required: false
     description:
-      'Review passes in deep mode. 2 adds a separate pass over failure paths; 1
-      costs roughly half as much.'
+      'Review passes in deep mode. 2 gives failure paths a separate pass; 1 covers
+      both in one pass and needs roughly half the requests.'
     default: '2'
   deep_suggest_fixes:
     required: false

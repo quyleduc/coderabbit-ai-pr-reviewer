@@ -26,7 +26,8 @@ with:
    Near the context limit the model has to stop reading and submit.
 3. A second session gets the same code but only asks what happens when devices, files,
    parsers or other systems fail. The shared start of the prompt can be cached. Set
-   `deep_passes: '1'` to skip it.
+   `deep_passes: '1'` to ask for both in one session, which needs about half the requests
+   and suits free tiers with a daily limit.
 4. Each finding needs an added line with exact evidence, a trigger, an impact, and
    matching quotes for any other file it cites. Mismatches go back to the model
    twice, then only the bad findings are dropped.
