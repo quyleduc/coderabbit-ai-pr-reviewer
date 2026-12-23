@@ -78,4 +78,7 @@ at least that much, at a lower price where the provider caches prompts.
   and make the job fail.
 - `path_filters` still applies. The defaults exclude YAML, JSON and TOML from review,
   although the agent can read those files.
-- Accuracy on real pull requests has not been measured yet.
+- Accuracy depends on the model and is only known from a small trial with the free
+  Nemotron 3 Ultra (December 2026, two runs each): it found all 4 bugs planted in a small
+  change without a false comment, but posted 1 and 2 false comments on a real 14-file
+  pull request.
