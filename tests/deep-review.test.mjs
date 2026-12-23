@@ -568,3 +568,14 @@ test('the verifier may read twice, then has to decide', async () => {
   assert.equal(result.findings.length, 1)
   assert.match(requests[4].body.messages.filter(m => m.role === 'tool').at(-1).content, /Reading budget used up/)
 })
+
+test('a defect that was counted but not submitted is asked for once', async () => {
+  const counted = (count, findings) => ['submit_review', {...review(findings)[1], defect_count: count}]
+  const other = {...finding, rule_id: 'RESOURCE_LEAK', problem: 'Forgotten defect'}
+  const both = ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', confidence: 95}, {id: 2, verdict: 'confirmed', confidence: 95}]}]
+  const {result, requests} = await run(P, [[counted(2, [finding])], [counted(2, [finding, other])], [both]])
+  assert.equal(result.findings.length, 2)
+  assert.match(requests[1].body.messages.at(-1).content, /counted 2 defects but submitted 1/)
+  const kept = await run(P, [[counted(2, [finding])], [counted(2, [finding])], [verdict('confirmed')]])
+  assert.equal(kept.result.findings.length, 1)
+})

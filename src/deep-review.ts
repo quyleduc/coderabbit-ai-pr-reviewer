@@ -277,7 +277,11 @@ const submitReview = (fixes: boolean): ToolSpec => ({
         result: text('The code that prevents it, or "defect"')
       })
     },
-    summary: text('What the change does and how risky it is, 2-5 sentences'),
+    // Models named a defect in the summary and then forgot to submit it.
+    // eslint-disable-next-line camelcase
+    defect_count: integer(
+      'How many different defects you established; each needs its own finding'
+    ),
     findings: {
       type: 'array',
       items: object(
@@ -315,7 +319,8 @@ const submitReview = (fixes: boolean): ToolSpec => ({
           'support'
         ]
       )
-    }
+    },
+    summary: text('What the change does and how risky it is, 2-5 sentences')
   })
 })
 
@@ -1018,6 +1023,7 @@ export async function runDeepReview(
     // Small models skip the investigation unless an empty one is refused.
     let minChecks = 0
     let askedForChecks = false
+    let askedForAll = false
     let unavailable = false
     const onSubmit = (
       raw: Record<string, unknown>
@@ -1074,6 +1080,17 @@ export async function runDeepReview(
           )}`
         }
       }
+      if (Number(raw.defect_count) > raw.findings.length && !askedForAll) {
+        askedForAll = true
+        return {
+          ok: false,
+          feedback: `You counted ${Number(
+            raw.defect_count
+          )} defects but submitted ${
+            raw.findings.length
+          } findings. Submit all findings again with the missing ones, or correct the count.`
+        }
+      }
       return {ok: true, value: latest}
     }
 
@@ -1088,6 +1105,7 @@ export async function runDeepReview(
       corrections = 0
       latest = undefined
       askedForChecks = false
+      askedForAll = false
       minChecks =
         focus !== 'failure'
           ? wantedChecks(batch)
