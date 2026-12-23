@@ -4957,6 +4957,7 @@ const SMALL_FILE_LINES = 120;
 const MAX_DEFINITION_LINES = 40;
 const MAX_CALLERS = 8;
 const MAX_SYMBOLS = 60;
+const MAX_PLACES = 400;
 const CODE = /\.(?:c|h|cc|cpp|cxx|hh|hpp|ino|py|pyi|[cm]?[jt]sx?|go|rs|java|kt|cs|swift|rb|php|scala|lua|sh|vue|svelte)$/i;
 const C_LIKE = /\.(?:c|h|cc|cpp|cxx|hh|hpp|ino)$/i;
 const JS_LIKE = /\.(?:[cm]?[jt]sx?|vue|svelte)$/i;
@@ -5198,6 +5199,11 @@ function classify(line, name, language) {
         indent(line) <= 4) {
         return trimmed.endsWith(';') ? 'declaration' : 'definition';
     }
+    // A class method whose signature may continue on the next line.
+    if (language === 'js' &&
+        new RegExp(`^(?:(?:public|private|protected|static|override|async|get|set)\\s+)+\\*?${name}\\s*(?:<[^(]*>)?\\(`).test(trimmed)) {
+        return 'definition';
+    }
     // Method shorthand.
     return language === 'js' &&
         !KEYWORDS.has(name) &&
@@ -5232,7 +5238,7 @@ function locate(repo, names, families) {
                     continue;
                 seen.add(name);
                 const places = found.get(name) ?? [];
-                if (places.length < 400) {
+                if (places.length < MAX_PLACES) {
                     places.push({
                         path,
                         line: index + 1,
@@ -5456,6 +5462,106 @@ function hasCaller(repo, path, at) {
         return (locate(repo, new Set([name])).get(name) ?? []).some(place => place.kind === 'use' && !TEST_PATH.test(place.path));
     }
     return undefined;
+}
+const MAX_CLAIM_FUNCTIONS = 8;
+const MAX_CLAIM_USES = 8;
+const MAX_CLAIM_PAIRS = 10;
+const definesFunction = (line, name) => new RegExp(`\\b${name}\\s*(?:<[^(]*>)?\\(|\\b${name}\\b[^=]*=\\s*(?:async\\b|function\\b|\\(|\\w+\\s*=>)`).test(line);
+/** The innermost function around a line, also when its signature is split. */
+function functionAround(lines, at, language) {
+    for (const header of headersAround(lines, at)) {
+        let head = header;
+        if (/^\s*\)/.test(lines[head - 1])) {
+            const depth = indent(lines[head - 1]);
+            do
+                head--;
+            while (head > 1 &&
+                !(indent(lines[head - 1]) <= depth && lines[head - 1].trim()));
+        }
+        const line = lines[head - 1] ?? '';
+        const name = definedName(line, language);
+        if (name && definesFunction(line, name))
+            return name;
+    }
+    return undefined;
+}
+/**
+ * Where the functions named in findings are really used. Models state calls
+ * that do not exist, and a text search settles that without a model turn.
+ */
+function callFacts(repo, findings) {
+    const named = findings.map(text => new Set(
+    // Plain words are no function names; "retry" or "file" would mislead.
+    (text.match(/[A-Za-z_]\w{3,}/g) ?? []).filter(name => /[a-z\d][A-Z]|\w_\w/.test(name) && !KEYWORDS.has(name))));
+    const files = new Map();
+    const linesOf = (path) => {
+        const lines = files.get(path) ?? (0,repo_snapshot/* sourceLines */.Jj)(repo.files.get(path) ?? '');
+        files.set(path, lines);
+        return lines;
+    };
+    const facts = new Map();
+    const all = new Set(named.flatMap(names => [...names]));
+    for (const [name, places] of locate(repo, all)) {
+        if (facts.size >= MAX_CLAIM_FUNCTIONS)
+            break;
+        const runtime = places.filter(place => isRuntimeCode(place.path));
+        const textAt = (place) => linesOf(place.path)[place.line - 1];
+        const defined = runtime.filter(place => place.kind === 'definition');
+        // Several things of one name cannot be told apart by text.
+        if (defined.length !== 1 ||
+            !definesFunction(textAt(defined[0]), name) ||
+            places.length >= MAX_PLACES ||
+            runtime.some(place => place.kind === 'use' &&
+                new RegExp(`\\b${name}\\??\\s*(?::|=(?!=))`).test(textAt(place)))) {
+            continue;
+        }
+        const { path, line } = defined[0];
+        const uses = runtime.filter(place => {
+            if (place.kind !== 'use')
+                return false;
+            const lines = linesOf(place.path);
+            const top = headersAround(lines, place.line).pop() ?? place.line;
+            return !/^\s*(?:import\b|from\b|#\s*include\b|export\s*(?:type\s*)?\{)/.test(lines[top - 1]);
+        });
+        facts.set(name, {
+            path,
+            body: { from: line, to: blockEnd(linesOf(path), line) },
+            uses,
+            rows: uses.slice(0, MAX_CLAIM_USES).map(place => {
+                const user = functionAround(linesOf(place.path), place.line, family(place.path));
+                return `- ${place.path}:${place.line}${user ? ` in ${user}` : ''}: ${(0,repo_snapshot/* clip */.$Q)(textAt(place).trim())}`;
+            })
+        });
+    }
+    const mentions = (user, name) => {
+        const { path, body } = facts.get(user);
+        return facts
+            .get(name)
+            .uses.some(use => use.path === path && use.line >= body.from && use.line <= body.to);
+    };
+    const apart = new Set();
+    for (const names of named) {
+        const known = [...facts.keys()].filter(name => names.has(name));
+        for (const [index, a] of known.entries()) {
+            for (const b of known.slice(index + 1)) {
+                if (!mentions(a, b) && !mentions(b, a))
+                    apart.add(`${a} / ${b}`);
+            }
+        }
+    }
+    const parts = [...facts].map(([name, { path, body, uses, rows }]) => [
+        `${name} (${path}:${body.from}) ${uses.length > 0 ? 'is used at:' : 'is not used outside tests.'}`,
+        ...rows,
+        ...(uses.length > rows.length
+            ? [`[${uses.length - rows.length} more, see find_symbol]`]
+            : [])
+    ].join('\n'));
+    if (apart.size > 0) {
+        parts.push(`Neither function mentions the other: ${[...apart]
+            .slice(0, MAX_CLAIM_PAIRS)
+            .join('; ')}`);
+    }
+    return parts.join('\n');
 }
 /** Names too common to say anything about error handling. */
 const HARMLESS = new Set('get set has add append push pop join split strip format log debug info warning error isinstance getattr hasattr min max abs round sorted range enumerate zip map filter keys values items update extend copy replace lower upper startswith endswith String Number Boolean Array Object now time'.split(' '));
@@ -6125,6 +6231,7 @@ These findings come from a model that is often wrong. Usual mistakes, all to be 
 - It calls it a defect that a program stops with an error. If the caller could do nothing useful with bad or missing input, stopping is right; look for a promise to continue.
 - It objects to something without a wrong result: an unused argument, a different message, an unusual but working style.
 - Its own trigger, followed through the code, gives the right result.
+- It says that one function calls another, and the list of uses does not show that call.
 - It reports the announced purpose of the PR as lost behavior.
 - It says two places handle the same data differently, without following that data from where it is created: often it was already converted or checked before it gets here. Find the real caller first.
 - The trigger is a direct call or setting that nothing in the repository uses.
@@ -6258,6 +6365,8 @@ function parseCandidate(raw, added, repo, fixes) {
             : null
     };
 }
+/** Lists show no code spans, so what was inert inside them is cleaned again. */
+const brief = (item) => `${item.path}:${item.line}: ${(0,review_protocol/* sanitizeFindingMessage */.AY)(item.problem.replace(/`/g, ''))}`;
 function formatFinding(item, verified, unused = false, fix = null) {
     const parts = [
         `**${item.severity.toUpperCase()} / ${item.ruleId}**`,
@@ -6290,6 +6399,7 @@ function formatFinding(item, verified, unused = false, fix = null) {
         ...(item.uniqueEvidence ? { evidence: item.evidence } : {}),
         message: parts.join('\n\n'),
         verified,
+        brief: brief(item),
         marker
     };
 }
@@ -6397,6 +6507,7 @@ function verifyPrompt(candidates, input, shown) {
         }
     }
     const origins = fieldOrigins(input.repo, candidates.flatMap(item => [item, ...item.support]));
+    const calls = callFacts(input.repo, candidates.map(item => `${item.problem}\n${item.trigger}\n${item.impact}`));
     const fixes = input.suggestFixes === true;
     const patches = new Map(input.files.map(file => [file.path, file.patch]));
     let left = input.maxContextTokens;
@@ -6461,6 +6572,9 @@ function verifyPrompt(candidates, input, shown) {
             ? `## Where the fields used there are filled in (untrusted, text search)\n${origins
                 .map(at => `${at.path}:${at.line}: ${at.text}`)
                 .join('\n')}`
+            : '',
+        calls
+            ? `## Uses of the functions named in the findings (untrusted, every match of a text search outside tests)\nCheck every "X calls Y" in a finding against this list. A call on another object, such as \`client.api.save(\`, is not a call of the \`save\` defined here.\n${calls}`
             : '',
         related
             ? `## Related code found by text search (untrusted, may be incomplete)\n${related}`
@@ -6864,10 +6978,7 @@ async function runDeepReview(input) {
             }
             published.set(index + 1, severity);
             if (severity === 'low') {
-                // Lists show no code spans, so what was inert inside them must be
-                // cleaned again.
-                const problem = (0,review_protocol/* sanitizeFindingMessage */.AY)(item.problem.replace(/`/g, ''));
-                result.minor.push(`${item.path}:${item.line}: ${problem}`);
+                result.minor.push(brief(item));
                 continue;
             }
             // Models overrate code that nothing calls; that much can be checked.
@@ -7112,7 +7223,9 @@ async function deepReview(commenter, options, job) {
     }
     const posted = await commenter.publishedBotCommentBodies(pr.number);
     const fresh = (0,review_dedup/* filterUnpublishedFindings */.kL)(result.findings.filter(({ marker }) => !marker || !posted.some(body => body.includes(marker))), posted, lib_commenter/* formatReviewCommentBody */.lt);
-    const { selected, omitted } = (0,review_protocol/* selectTopFindings */.Kf)(fresh, MAX_DEEP_FINDINGS);
+    // About half of unchecked findings are wrong, so they do not become comments.
+    const { selected, omitted } = (0,review_protocol/* selectTopFindings */.Kf)(fresh.filter(finding => finding.verified), MAX_DEEP_FINDINGS);
+    const unchecked = fresh.filter(finding => !finding.verified);
     for (const finding of selected) {
         await commenter.bufferReviewComment(finding.path, finding.startLine, finding.endLine, finding.message, finding.evidence);
     }
@@ -7128,6 +7241,7 @@ async function deepReview(commenter, options, job) {
         retired > 0 ? `* Earlier comments now outdated: ${retired}` : '',
         result.invalid > 0 ? `* Dropped, no source match: ${result.invalid}` : '',
         omitted > 0 ? `* Over the limit of ${MAX_DEEP_FINDINGS}: ${omitted}` : '',
+        listSection('Could not be verified, may be wrong; run the review again', unchecked.map(finding => finding.brief), 400, rows),
         listSection('Minor points, not posted as comments', result.minor, 400, rows),
         listSection('Files reviewed', result.reviewedFiles, undefined, rows),
         listSection('Files not fully reviewed', incomplete, undefined, rows),
@@ -7159,7 +7273,9 @@ async function deepReview(commenter, options, job) {
         summary,
         fitSections(render),
         `${lib_commenter/* SHORT_SUMMARY_START_TAG */.Es}${summary}\n${lib_commenter/* SHORT_SUMMARY_END_TAG */.Nz}`,
-        complete && published ? job.completionMarker : job.previousCommitsBlock
+        complete && published && unchecked.length === 0
+            ? job.completionMarker
+            : job.previousCommitsBlock
     ]
         .filter(part => part !== '')
         .join('\n\n'), lib_commenter/* SUMMARIZE_TAG */.Zs, 'replace');

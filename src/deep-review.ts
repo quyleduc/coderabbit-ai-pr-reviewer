@@ -8,6 +8,7 @@ import type {AgentSession, ReviewUsage, ToolSpec} from './agent-llm.ts'
 // eslint-disable-next-line import/extensions
 import {runAgent, type SubmitCheck} from './agent-loop.ts'
 import {
+  callFacts,
   enclosingBlock,
   findSymbol,
   hasCaller,
@@ -120,6 +121,8 @@ export interface DeepFinding {
   evidence?: string
   message: string
   verified: boolean
+  /** One line for lists, without code marks. */
+  brief: string
   /** Stable across rewording; absent when the line is not unique. */
   marker?: string
 }
@@ -463,6 +466,7 @@ These findings come from a model that is often wrong. Usual mistakes, all to be 
 - It calls it a defect that a program stops with an error. If the caller could do nothing useful with bad or missing input, stopping is right; look for a promise to continue.
 - It objects to something without a wrong result: an unused argument, a different message, an unusual but working style.
 - Its own trigger, followed through the code, gives the right result.
+- It says that one function calls another, and the list of uses does not show that call.
 - It reports the announced purpose of the PR as lost behavior.
 - It says two places handle the same data differently, without following that data from where it is created: often it was already converted or checked before it gets here. Find the real caller first.
 - The trigger is a direct call or setting that nothing in the repository uses.
@@ -625,6 +629,12 @@ function parseCandidate(
   }
 }
 
+/** Lists show no code spans, so what was inert inside them is cleaned again. */
+const brief = (item: Candidate): string =>
+  `${item.path}:${item.line}: ${sanitizeFindingMessage(
+    item.problem.replace(/`/g, '')
+  )}`
+
 function formatFinding(
   item: Candidate,
   verified: boolean,
@@ -661,6 +671,7 @@ function formatFinding(
     ...(item.uniqueEvidence ? {evidence: item.evidence} : {}),
     message: parts.join('\n\n'),
     verified,
+    brief: brief(item),
     marker
   }
 }
@@ -815,6 +826,10 @@ function verifyPrompt(
     input.repo,
     candidates.flatMap(item => [item, ...item.support])
   )
+  const calls = callFacts(
+    input.repo,
+    candidates.map(item => `${item.problem}\n${item.trigger}\n${item.impact}`)
+  )
   const fixes = input.suggestFixes === true
   const patches = new Map(input.files.map(file => [file.path, file.patch]))
   let left = input.maxContextTokens
@@ -897,6 +912,9 @@ function verifyPrompt(
       ? `## Where the fields used there are filled in (untrusted, text search)\n${origins
           .map(at => `${at.path}:${at.line}: ${at.text}`)
           .join('\n')}`
+      : '',
+    calls
+      ? `## Uses of the functions named in the findings (untrusted, every match of a text search outside tests)\nCheck every "X calls Y" in a finding against this list. A call on another object, such as \`client.api.save(\`, is not a call of the \`save\` defined here.\n${calls}`
       : '',
     related
       ? `## Related code found by text search (untrusted, may be incomplete)\n${related}`
@@ -1364,10 +1382,7 @@ export async function runDeepReview(
       }
       published.set(index + 1, severity)
       if (severity === 'low') {
-        // Lists show no code spans, so what was inert inside them must be
-        // cleaned again.
-        const problem = sanitizeFindingMessage(item.problem.replace(/`/g, ''))
-        result.minor.push(`${item.path}:${item.line}: ${problem}`)
+        result.minor.push(brief(item))
         continue
       }
       // Models overrate code that nothing calls; that much can be checked.
