@@ -7,6 +7,7 @@ import {loadCompletePullRequestFiles, verifyPullRequestPatch} from '../src/pr-fi
 import {resolveLlmConnection} from '../src/llm-provider.ts'
 import {requestLlmText} from '../src/llm-adapters.ts'
 import {classifyShadowFailure, shadowOutcome, stopsShadow} from '../src/shadow-errors.ts'
+import {fetchWithRetry} from './github-reader.mjs'
 import {runShadowWithFallback, shadowCandidates} from './shadow-deep.mjs'
 
 const MAX_FILES = 20
@@ -55,16 +56,15 @@ async function main() {
 
   const api = async path => {
     if (!path.startsWith('/repos/' + repository + '/')) throw new Error('scope')
-    const response = await fetch('https://api.github.com' + path, {
+    const response = await fetchWithRetry('https://api.github.com' + path, {
       headers: {
         accept: 'application/vnd.github+json',
         authorization: 'Bearer ' + token,
         'x-github-api-version': '2022-11-28'
       },
-      redirect: 'error',
-      signal: AbortSignal.timeout(30000)
-    })
-    if (!response.ok) throw new Error(response.status === 429 ? 'github_rate_limit' : 'github_read_failed')
+      redirect: 'error'
+    }, 30000)
+    if (!response.ok) throw new Error(response.status === 429 ? 'github_rate_limit' : 'GitHub HTTP ' + response.status)
     return response.json()
   }
 
@@ -120,7 +120,7 @@ async function main() {
         env.LLM_API_PROTOCOL || 'auto'
       )
     }]
-    if (candidates.length === 0) throw new Error('setup')
+    if (candidates.length === 0) throw new Error('Missing any provider credentials')
     const {provider, model, connection} = candidates[0]
     Object.assign(result, {provider, model})
     let totalHunks = 0
@@ -244,9 +244,12 @@ try {
   await main()
 } catch (error) {
   const message = error instanceof Error ? error.message : ''
+  const http = /^GitHub HTTP (\d{3})\b/.exec(message)
   const code = ['setup', 'scope', 'stale_pr', 'github_rate_limit'].includes(message)
     ? message
-    : 'shadow_failed'
+    : http ? 'github_http_' + http[1]
+    : /^Missing [\w-]+ provider credentials$/.test(message) ? 'missing_provider_key'
+    : message === 'GitHub request failed' ? 'github_unreachable' : 'shadow_failed'
   console.error(JSON.stringify({status: 'inconclusive', error: code}))
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY,

@@ -23,11 +23,15 @@ const answers = {
   submit_verdicts: () => ({verdicts: [{id: 1, trace: 't', against: 'none', proof, verdict: 'confirmed', severity: 'medium', confidence: 95, duplicate_of: 0, reached_by: 'src/run.c:2'}]})
 }
 let reviews = 0
+let archives = 0
 const json = (data, status = 200) => new Response(JSON.stringify(data), {status})
 globalThis.fetch = async (url, init = {}) => {
   const {hostname, pathname} = new URL(url)
   if (hostname === 'api.github.com') {
     if ((init.method ?? 'GET') !== 'GET') throw new Error('Shadow must not write')
+    if (pathname.includes('/tarball/') && process.env.FAKE_GITHUB && archives++ < Number(process.env.FAKE_GITHUB_TIMES)) {
+      return json({}, Number(process.env.FAKE_GITHUB))
+    }
     if (pathname.endsWith('/files')) return json([file])
     if (pathname.endsWith('/pulls/7')) return json(pull)
     if (pathname.includes('/tarball/')) return new Response(tar)
