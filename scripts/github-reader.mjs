@@ -1,11 +1,23 @@
+/** One failed read must not end a run: tries again after network errors and HTTP 5xx. */
+export async function fetchWithRetry(url, init, timeoutMs, wait = ms => new Promise(done => setTimeout(done, ms))) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetch(url, {...init, signal: AbortSignal.timeout(timeoutMs)})
+      if (response.status < 500 || attempt === 2) return response
+    } catch {
+      if (attempt === 2) throw new Error('GitHub request failed')
+    }
+    await wait(2000 * (attempt + 1))
+  }
+}
+
 /** Read-only GitHub access for deep review outside the action. GET requests only. */
 export function createGitHubReader(repository, token) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) throw new Error('scope')
   const get = async (path, accept = 'application/vnd.github+json') => {
-    const response = await fetch(`https://api.github.com/repos/${repository}${path}`, {
-      headers: {accept, ...(token ? {authorization: `Bearer ${token}`} : {})},
-      signal: AbortSignal.timeout(120000)
-    })
+    const response = await fetchWithRetry(`https://api.github.com/repos/${repository}${path}`, {
+      headers: {accept, ...(token ? {authorization: `Bearer ${token}`} : {})}
+    }, 120000)
     if (response.status === 404 && path.startsWith('/contents/')) return null
     if (!response.ok) throw new Error(`GitHub HTTP ${response.status} for ${path.split('?')[0]}`)
     return response
