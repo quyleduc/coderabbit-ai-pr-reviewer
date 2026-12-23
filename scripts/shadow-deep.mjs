@@ -29,7 +29,8 @@ export async function runShadowWithFallback(candidates, input) {
   let best
   for (const {provider, model, connection} of candidates) {
     if (best && Date.now() > input.deadline) break
-    // Google limits free use per minute as well as per day, so waiting can help.
+    // Google limits free use per minute as well as per day and is often
+    // overloaded (HTTP 503), so waiting can help.
     const result = {provider, model, ...await runShadowDeep({
       ...input, connection, model, waitForRateLimit: provider === 'gemini'
     })}
@@ -63,7 +64,7 @@ export async function runShadowDeep({repository, token, pr, files, connection, m
     createSession: (system, tools) => {
       const session = createAgentSession({
         connection, model, system, tools, maxOutputTokens: MAX_OUTPUT_TOKENS,
-        timeoutMs: 300000, retries: waitForRateLimit ? 2 : 1,
+        timeoutMs: waitForRateLimit ? 180000 : 300000, retries: waitForRateLimit ? 3 : 1,
         retryRateLimits: waitForRateLimit, rateLimitDelayMs: 60000
       })
       return {...session, next: async () => {

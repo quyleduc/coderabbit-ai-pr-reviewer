@@ -204,6 +204,8 @@ function openAiSession(options: AgentSessionOptions): AgentSession {
   const limitField =
     base.hostname === 'api.openai.com' ? 'max_completion_tokens' : 'max_tokens'
   const isMistral = base.hostname === 'api.mistral.ai'
+  // Small Gemini models barely think by default and then miss plain bugs.
+  const isGoogle = base.hostname === 'generativelanguage.googleapis.com'
   const toolNames = new Map<string, string>()
   let cacheKey: string | undefined
   return {
@@ -248,6 +250,8 @@ function openAiSession(options: AgentSessionOptions): AgentSession {
         // eslint-disable-next-line camelcase
         ...(isMistral ? {prompt_cache_key: cacheKey} : {}),
         [limitField]: options.maxOutputTokens,
+        // eslint-disable-next-line camelcase
+        ...(isGoogle ? {reasoning_effort: 'high'} : {}),
         tools: options.tools.map(tool => ({
           type: 'function',
           function: {

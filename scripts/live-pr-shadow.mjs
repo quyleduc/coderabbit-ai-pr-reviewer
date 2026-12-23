@@ -226,7 +226,7 @@ async function main() {
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n')
   console.log(JSON.stringify({
     mode: result.mode, provider: result.provider, attempts: result.attempts?.map(attempt =>
-      attempt.provider + ':' + attempt.filesReviewed), status: result.status, filesFetched: result.filesFetched,
+      attempt.provider + '=' + attempt.model + ':' + attempt.filesReviewed), status: result.status, filesFetched: result.filesFetched,
     filesReviewed: result.filesReviewed, hunksReviewed: result.hunksReviewed,
     findings: result.findings.length, minor: result.minor?.length, rejected: result.rejected, usage: result.usage,
     incompleteReasons: result.incompleteReasons

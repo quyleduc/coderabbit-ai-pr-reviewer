@@ -29,5 +29,25 @@ for (const protocol of ['auto', 'openai-chat-completions']) {
     const replayed = sent[1].body.messages.find(m => m.role === 'assistant').tool_calls
     assert.deepEqual(replayed.map(c => c.extra_content.google.thought_signature), ['sig-1', 'sig-2'])
     assert.equal(replayed[1].function.arguments, '{}')
+    assert.equal(sent[0].body.reasoning_effort, 'high')
   })
 }
+
+test('an overloaded server gets the long wait, other server errors the short one', async () => {
+  for (const [status, wait] of [[503, 60000], [500, 1000]]) {
+    const waits = []
+    let first = true
+    const session = createAgentSession({
+      connection: resolveLlmConnection('gemini', {GEMINI_API_KEY: 'k'}),
+      model: 'm', system: 's', tools: [], maxOutputTokens: 100, retries: 1, rateLimitDelayMs: 60000,
+      delay: async ms => { waits.push(ms) },
+      fetcher: async () => {
+        if (first) { first = false; return new Response('{}', {status}) }
+        return new Response(JSON.stringify({choices: [{finish_reason: 'stop', message: {content: 'ok'}}]}))
+      }
+    })
+    session.addUser('go')
+    assert.equal((await session.next()).stop, 'end')
+    assert.deepEqual(waits, [wait])
+  }
+})

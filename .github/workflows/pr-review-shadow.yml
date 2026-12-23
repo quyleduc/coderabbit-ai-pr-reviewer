@@ -65,6 +65,8 @@ jobs:
           # Free models, first choice first. One without a key is skipped, and a deep
           # review moves on to the next one when a provider fails or runs out.
           SHADOW_MODELS: >-
+            gemini=gemini-3-flash-preview,
+            gemini=gemini-3.6-flash,
             gemini=gemini-3.8-flash,
             nvidia=nvidia/nemotron-3-ultra-550b-a55b,
             openrouter=nvidia/nemotron-3-ultra-550b-a55b:free
