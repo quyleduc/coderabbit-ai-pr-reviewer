@@ -2,7 +2,7 @@
 
 ## Modes
 
-1. **Shadow**: analyze a pinned pull request diff, validate every model finding against added-line evidence, and save a JSON artifact. Never post comments, reviews, labels, statuses, or PR edits.
+1. **Shadow**: analyze a pinned pull request diff, validate every model finding against added-line evidence, and save a JSON artifact. Never post comments, reviews, labels, statuses, or PR edits. It runs the deep mode by default; the fast mode can be chosen when starting it by hand. PR code is read as text in memory and never executed.
 2. **Canary**: publish only after an explicit maintainer trigger and only through the existing review publication safeguards.
 3. **Default-on**: consider only after the shadow and canary exit criteria below pass.
 
@@ -10,7 +10,7 @@
 
 - Analyze source changes only. Skip generated bundles, lockfiles, vendored dependencies, binaries, and files without a complete text patch.
 - Never execute or check out pull-request code in a privileged workflow.
-- Limit an evaluation to 20 files, 100 hunks, 64 KiB per patch, and 50 model findings. Exceeding a limit makes the run inconclusive; it must not be reported as a clean review.
+- Limit an evaluation to 20 files and, in fast mode, 100 hunks, 64 KiB per patch, and 50 model findings. Exceeding a limit makes the run inconclusive; it must not be reported as a clean review.
 - Every finding must use a canonical rule ID, severity, actionable message, exact evidence from an added line, and an inline location on that same added line.
 - Suppress style-only, speculative, duplicate, or unsupported comments. Cap publishable findings at three per pull request.
 

@@ -12,6 +12,11 @@ on:
         description: Same-repository pull request number
         required: true
         type: number
+      mode:
+        description: deep reads the whole repository, fast only the diff
+        type: choice
+        options: [deep, fast]
+        default: deep
 
 permissions:
   contents: read
@@ -37,7 +42,7 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       pull-requests: read
@@ -56,9 +61,12 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           SHADOW_PR_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
           SHADOW_ALLOW_CLOSED: ${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'coderabbit-model-only' }}
-          LLM_PROVIDER: openrouter
+          SHADOW_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'deep' }}
+          # A deep review takes about 7-14 requests; OpenRouter allows 50 free ones a day.
+          LLM_PROVIDER: ${{ secrets.NVIDIA_API_KEY != '' && 'nvidia' || 'openrouter' }}
           LLM_API_PROTOCOL: auto
-          LLM_MODEL: nvidia/nemotron-3-ultra-550b-a55b:free
+          LLM_MODEL: ${{ secrets.NVIDIA_API_KEY != '' && 'nvidia/nemotron-3-ultra-550b-a55b' || 'nvidia/nemotron-3-ultra-550b-a55b:free' }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: node --experimental-strip-types scripts/live-pr-shadow.mjs
       - name: Save validated shadow report
