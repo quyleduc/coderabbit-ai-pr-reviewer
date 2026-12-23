@@ -43,6 +43,8 @@ export class Options {
   deepContextTokens: number
   deepPasses: 1 | 2
   deepSuggestFixes: boolean
+  deepVerifyProvider: string
+  deepVerifyModel: string
 
   constructor(
     debug: boolean,
@@ -68,7 +70,9 @@ export class Options {
     deepMaxOutputTokens = '16000',
     deepContextTokens = '128000',
     deepPasses = '2',
-    deepSuggestFixes = false
+    deepSuggestFixes = false,
+    deepVerifyProvider = '',
+    deepVerifyModel = ''
   ) {
     this.reviewMode = reviewMode === 'deep' ? 'deep' : 'fast'
     this.deepMaxOutputTokens = parseIntWithFallback(
@@ -77,6 +81,8 @@ export class Options {
       1024
     )
     this.deepSuggestFixes = deepSuggestFixes
+    this.deepVerifyProvider = deepVerifyProvider.trim()
+    this.deepVerifyModel = deepVerifyModel.trim()
     this.deepPasses = deepPasses.trim() === '1' ? 1 : 2
     this.deepContextTokens = parseIntWithFallback(
       deepContextTokens,
@@ -142,6 +148,7 @@ export class Options {
     info(`llm_protocol: ${this.llmProtocol}`)
     info(`language: ${this.language}`)
     info(`review_mode: ${this.reviewMode}`)
+    info(`deep_verify_model: ${this.deepVerifyModel || 'same as review'}`)
   }
 
   checkPath(path: string): boolean {

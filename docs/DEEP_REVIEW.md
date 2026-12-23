@@ -13,6 +13,21 @@ with:
   deep_context_tokens: '128000' # context window of that model
 ```
 
+### A second model as verifier
+
+A model that checks its own findings tends to repeat its own mistakes. Another model can
+judge them instead:
+
+```yaml
+  deep_verify_provider: 'gemini' # empty: same as llm_provider
+  deep_verify_model: 'gemini-3-flash-preview' # empty: the heavy model checks
+```
+
+Add that provider's API key to the environment. It receives the findings, the cited code
+and the PR text. When it is rate-limited, overloaded or does not finish, the heavy model
+judges the findings instead. A missing key stops the run. How much this improves
+precision has not been measured yet.
+
 ## How it works
 
 1. The repository at the PR head is downloaded once and kept in memory.
@@ -32,7 +47,8 @@ with:
    matching quotes for any other file it cites. Mismatches go back to the model
    twice, then only the bad findings are dropped.
 5. When all files are done, a fresh session gets all findings with their cited code and
-   tries to disprove each one, up to 4 turns. It has to trace the trigger first and quote
+   tries to disprove each one, up to 6 turns. It also sees the PR title and description, so
+   announced behavior is not reported as a defect. It has to trace the trigger first and quote
    real source lines as proof; without them the finding is dropped. Rejected, repeated and low-confidence ones
    are dropped. Minor ones, and ones nothing in the repository can set off, are only
    listed in the summary. Code without a caller cannot be rated high. If

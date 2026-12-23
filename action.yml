@@ -173,6 +173,19 @@ inputs:
       'Post one-click fixes in deep mode. Only for strong models: smaller ones
       propose changes that add new bugs.'
     default: 'false'
+  deep_verify_provider:
+    required: false
+    description:
+      'Provider of the model that checks findings in deep mode; empty means
+      llm_provider. Set its API key secret in the environment as well.'
+    default: ''
+  deep_verify_model:
+    required: false
+    description:
+      'Model that checks findings in deep mode; empty means the heavy model. A
+      different model does not repeat the mistakes of the first. If it fails,
+      the heavy model checks them.'
+    default: ''
   llm_provider:
     required: false
     description:

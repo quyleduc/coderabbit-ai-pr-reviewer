@@ -169,3 +169,36 @@ export function resolveLlmConnection(
       : {})
   }
 }
+
+export interface VerifierModel {
+  provider: string
+  model: string
+  connection: LlmConnection
+}
+
+/** The optional second model for judging findings; null when none is set. */
+export function resolveVerifierModel(
+  setting: {provider: string; model: string},
+  review: {provider: string; connection: LlmConnection; baseUrl: string},
+  environment: LlmEnvironment
+): VerifierModel | null {
+  const model = setting.model.trim()
+  const provider = setting.provider.trim() || review.provider
+  if (!model) {
+    if (!setting.provider.trim()) return null
+    throw new Error('deep_verify_provider needs deep_verify_model')
+  }
+  return {
+    provider,
+    model,
+    connection:
+      provider === review.provider
+        ? review.connection
+        : resolveLlmConnection(
+            provider,
+            environment,
+            // Every other provider has a fixed address of its own.
+            provider === 'openai-compatible' ? review.baseUrl : ''
+          )
+  }
+}

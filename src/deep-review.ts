@@ -73,6 +73,13 @@ export interface DeepFile {
   previousPath?: string
 }
 
+export type SessionFactory = (
+  // eslint-disable-next-line no-unused-vars
+  system: string,
+  // eslint-disable-next-line no-unused-vars
+  tools: readonly ToolSpec[]
+) => AgentSession
+
 export interface DeepReviewInput {
   title: string
   description: string
@@ -93,8 +100,9 @@ export interface DeepReviewInput {
   suggestFixes?: boolean
   /** 2 gives failure paths a session of their own; 1 asks for both at once. */
   passes: 1 | 2
-  // eslint-disable-next-line no-unused-vars
-  createSession: (system: string, tools: readonly ToolSpec[]) => AgentSession
+  createSession: SessionFactory
+  /** A different model for judging findings; `createSession` when it fails. */
+  createVerifySession?: SessionFactory
   // eslint-disable-next-line no-unused-vars
   log?: (message: string) => void
 }
@@ -1238,11 +1246,11 @@ export async function runDeepReview(
 
     // Kept across turns, so one forgotten finding does not void the others.
     const verdicts = new Map<number, Verdict>()
-    let askedForProof = false
-    const seenByVerifier = new ShownCode()
-    try {
+    const judge = async (createSession: SessionFactory): Promise<string> => {
+      let askedForProof = false
+      const seenByVerifier = new ShownCode()
       const outcome = await runAgent({
-        session: input.createSession(verifySystem(fixes), [
+        session: createSession(verifySystem(fixes), [
           ...READ_TOOLS,
           submitVerdicts(fixes)
         ]),
@@ -1304,10 +1312,31 @@ export async function runDeepReview(
         },
         usage: result.usage
       })
-      if (outcome.status !== 'submitted')
-        log(`Finding verification incomplete: ${outcome.reason}`)
-    } catch (error) {
-      log(`Finding verification failed: ${(error as Error).message}`)
+      return outcome.status === 'submitted' ? '' : outcome.reason
+    }
+    let judged = false
+    if (input.createVerifySession) {
+      let reason: string
+      try {
+        reason = await judge(input.createVerifySession)
+      } catch (error) {
+        // Adapter errors are fixed strings that never carry provider bodies.
+        reason = (error as Error).message
+      }
+      judged = reason === ''
+      if (!judged) {
+        log(`Verifier model unavailable (${reason}); using the review model`)
+        // Two models may number duplicates differently, so do not mix them.
+        verdicts.clear()
+      }
+    }
+    if (!judged) {
+      try {
+        const reason = await judge(input.createSession)
+        if (reason) log(`Finding verification incomplete: ${reason}`)
+      } catch (error) {
+        log(`Finding verification failed: ${(error as Error).message}`)
+      }
     }
     const published = new Map<number, string>()
     for (const [index, item] of candidates.entries()) {
@@ -1322,19 +1351,19 @@ export async function runDeepReview(
         continue
       }
       // The verifier may only lower a severity, never raise it.
-      const judged = verdict?.unreached
+      const severity = verdict?.unreached
         ? 'low'
         : SEVERITIES.find(
             level => level === verdict?.severity || level === item.severity
           ) ?? item.severity
       // Only a finding that is itself published can stand in for this one.
       const original = published.get(verdict?.duplicateOf ?? 0)
-      if (original && (original !== 'low' || judged === 'low')) {
+      if (original && (original !== 'low' || severity === 'low')) {
         result.rejected++
         continue
       }
-      published.set(index + 1, judged)
-      if (judged === 'low') {
+      published.set(index + 1, severity)
+      if (severity === 'low') {
         // Lists show no code spans, so what was inert inside them must be
         // cleaned again.
         const problem = sanitizeFindingMessage(item.problem.replace(/`/g, ''))
@@ -1343,10 +1372,10 @@ export async function runDeepReview(
       }
       // Models overrate code that nothing calls; that much can be checked.
       const unused =
-        judged === 'high' && hasCaller(repo, item.path, item.line) === false
+        severity === 'high' && hasCaller(repo, item.path, item.line) === false
       result.findings.push(
         formatFinding(
-          {...item, severity: unused ? 'medium' : judged},
+          {...item, severity: unused ? 'medium' : severity},
           verdict !== undefined,
           unused,
           verdict?.fixWorks ? item.fix : null
