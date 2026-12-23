@@ -144,6 +144,7 @@ export async function deepReview(
     guidelines: input.guidelines,
     language: options.language,
     passes: options.deepPasses,
+    suggestFixes: options.deepSuggestFixes,
     maxContextTokens,
     concurrency: options.openaiConcurrencyLimit,
     createSession: (system, tools) =>

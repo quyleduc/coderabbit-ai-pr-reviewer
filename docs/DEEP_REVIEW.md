@@ -31,14 +31,16 @@ with:
    matching quotes for any other file it cites. Mismatches go back to the model
    twice, then only the bad findings are dropped.
 5. When all files are done, a fresh session gets all findings with their cited code and
-   tries to disprove each one, up to 4 turns. Rejected, repeated and low-confidence ones
+   tries to disprove each one, up to 4 turns. It has to trace the trigger first and quote
+   real source lines as proof; without them the finding is dropped. Rejected, repeated and low-confidence ones
    are dropped. Minor ones, and ones nothing in the repository can set off, are only
    listed in the summary. Code without a caller cannot be rated high. If
    this step fails, findings are posted with a "Not independently verified" note.
-6. A finding may carry a fix for at most 10 added lines, shown as a GitHub suggestion that
+6. With `deep_suggest_fixes: 'true'` (off by default), a finding may carry a fix for at most 10 added lines, shown as a GitHub suggestion that
    can be committed with one click. It is posted only if it passes static checks (range,
    balanced brackets, no hidden characters) and the second session confirms it. Otherwise
    only the finding is posted. Fixes are not compiled or tested, so read them first.
+   In a trial with a free model, some of its approved fixes would have added bugs.
 7. Up to 10 new findings are published, even when some files could not be reviewed.
    In that case the job fails and the comment lists the missing files.
 8. Earlier deep-review comments are marked outdated, and their threads resolved, when the
@@ -76,4 +78,7 @@ at least that much, at a lower price where the provider caches prompts.
   and make the job fail.
 - `path_filters` still applies. The defaults exclude YAML, JSON and TOML from review,
   although the agent can read those files.
-- Accuracy on real pull requests has not been measured yet.
+- Accuracy depends on the model and is only known from a small trial with the free
+  Nemotron 3 Ultra (December 2026, two runs each): it found all 4 bugs planted in a small
+  change without a false comment, but posted 1 and 2 false comments on a real 14-file
+  pull request.

@@ -39,7 +39,11 @@ const wire = {
 
 async function run(protocol, script, overrides = {}) {
   const requests = []
-  const queue = [...script]
+  // Scripted verdicts quote a real line unless a test sets proof itself.
+  const [proofPath, proofText] = [...(overrides.repo?.files ?? files)][0] ?? ['', '']
+  const proof = [{path: proofPath, line: 1, quote: proofText.split('\n')[0]}]
+  const queue = script.map(step => !Array.isArray(step) ? step : step.map(([name, input]) =>
+    [name, name === 'submit_verdicts' ? {verdicts: input.verdicts.map(item => ({proof, ...item}))} : input]))
   const fetcher = async (url, init) => {
     requests.push({url, headers: init.headers, body: JSON.parse(init.body)})
     const step = queue.shift()
@@ -492,35 +496,61 @@ test('broken tool arguments are not replayed, and reasoning replay is dropped wh
 test('a fix is posted only when the verifier confirms that it works', async () => {
   const fix = {start_line: 2, end_line: 2, code: 'struct cfg *c = get_config();\nreturn c ? c->timeout : 0;'}
   const judged = extra => ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', ...extra}]}]
-  const good = await run(P, [[review([{...finding, fix}])], [judged({fix_works: true})]])
+  const good = await run(P, [[review([{...finding, fix}])], [judged({fix_works: true})]], {suggestFixes: true})
   const {message, marker, startLine, endLine} = good.result.findings[0]
   assert.ok(message.includes('```suggestion\n  struct cfg *c = get_config();\n  return c ? c->timeout : 0;\n```'))
   assert.ok(message.endsWith(marker))
   assert.deepEqual([startLine, endLine], [2, 2])
   assert.match(good.requests[1].body.messages[1].content, /replaces lines 2-2:\n {2}struct cfg/)
   for (const extra of [{fix_works: false}, {}, {fix_works: 'true'}]) {
-    const {result} = await run(P, [[review([{...finding, fix}])], [judged(extra)]])
+    const {result} = await run(P, [[review([{...finding, fix}])], [judged(extra)]], {suggestFixes: true})
     assert.equal(result.findings.length, 1)
     assert.doesNotMatch(result.findings[0].message, /suggestion/)
   }
   // Without a verdict nobody has checked the fix.
-  const failed = await run(P, [[review([{...finding, fix}])], 400])
+  const failed = await run(P, [[review([{...finding, fix}])], 400], {suggestFixes: true})
   assert.match(failed.result.findings[0].message, /Not independently verified/)
   assert.doesNotMatch(failed.result.findings[0].message, /suggestion/)
 })
 
 test('a bad fix costs no extra turn and does not hide the finding', async () => {
   const {result, requests} = await run(P, [
-    [review([{...finding, fix: {start_line: 1, end_line: 2, code: 'x'}}])], [verdict('confirmed')]])
+    [review([{...finding, fix: {start_line: 1, end_line: 2, code: 'x'}}])], [verdict('confirmed')]], {suggestFixes: true})
   assert.equal(requests.length, 2)
   assert.equal(result.findings.length, 1)
 })
 
 test('a fix over several lines moves the comment to all of them, with the same marker', async () => {
-  const wide = {files: [{path: 'src/run.c', patch: '@@ -0,0 +1,3 @@\n+int run(void) {\n+  return get_config()->timeout;\n+}'}]}
+  const wide = {suggestFixes: true, files: [{path: 'src/run.c', patch: '@@ -0,0 +1,3 @@\n+int run(void) {\n+  return get_config()->timeout;\n+}'}]}
   const fix = {start_line: 1, end_line: 3, code: 'int run(void) {\n  return get_config() ? 1 : 0;\n}'}
   const ok = ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', fix_works: true}]}]
   const [plain, fixed] = [await run(P, [[review()], [ok]], wide), await run(P, [[review([{...finding, fix}])], [ok]], wide)]
   assert.deepEqual([fixed.result.findings[0].startLine, fixed.result.findings[0].endLine], [1, 3])
   assert.equal(fixed.result.findings[0].marker, plain.result.findings[0].marker)
+})
+
+test('fixes are neither asked for nor posted unless enabled', async () => {
+  const fix = {start_line: 2, end_line: 2, code: 'return 0;'}
+  const {result, requests} = await run(P, [[review([{...finding, fix}])], [['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', fix_works: true}]}]]])
+  assert.doesNotMatch(result.findings[0].message, /suggestion/)
+  assert.doesNotMatch(JSON.stringify(requests.map(r => r.body)), /fix_works|start_line":\{[^}]*replace|Proposed fix/)
+})
+
+test('a confirmed finding needs a real quoted line, asked for once', async () => {
+  const judge = proof => [['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', confidence: 95, proof}]}]]
+  const real = [{path: 'src/config.c', line: 2, quote: 'return NULL;'}]
+  const invented = [{path: 'src/config.c', line: 2, quote: 'return malloc(8);'}]
+  const repaired = await run(P, [[review()], judge(invented), judge(real)])
+  assert.equal(repaired.result.findings.length, 1)
+  assert.match(repaired.requests[2].body.messages.at(-1).content, /Finding 1: no line in proof exists/)
+  for (const proof of [invented, [], undefined, [{path: 'src/run.c', line: 3, quote: '}'}]]) {
+    const {result} = await run(P, [[review()], judge(proof), judge(proof)])
+    assert.deepEqual([result.findings.length, result.rejected], [0, 1])
+  }
+})
+
+test('the verifier has to work through the code before it decides', async () => {
+  const {requests} = await run(P, [[review()], [verdict('confirmed')]])
+  const tool = requests[1].body.tools.find(item => item.function.name === 'submit_verdicts')
+  assert.deepEqual(Object.keys(tool.function.parameters.properties.verdicts.items.properties).slice(0, 5), ['id', 'trace', 'against', 'proof', 'verdict'])
 })

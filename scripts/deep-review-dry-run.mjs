@@ -6,6 +6,8 @@
  *     node --experimental-strip-types scripts/deep-review-dry-run.mjs owner/repo 12
  *
  * PLAN=1 prints the size of the first requests and calls no model (no key needed).
+ * Instead of a number, "base...head" reviews any two refs without a pull request.
+ * SUGGEST_FIXES=1 also asks for fixes.
  * Optional: LLM_PROVIDER (default openai-compatible), LLM_API_PROTOCOL (default auto),
  * LLM_MAX_OUTPUT_TOKENS (default 16000), LLM_CONTEXT_TOKENS (default 128000), REVIEW_LANGUAGE (default en-US).
  */
@@ -17,7 +19,7 @@ import {loadCompletePullRequestFiles} from '../src/pr-files.ts'
 
 const env = process.env
 const [repository = '', number = ''] = process.argv.slice(2)
-if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^[1-9]\d*$/.test(number) || !(env.LLM_MODEL || env.PLAN)) {
+if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^(?:[1-9]\d*|[\w./-]+?\.\.\.[\w./-]+)$/.test(number) || !(env.LLM_MODEL || env.PLAN)) {
   console.error('Usage: LLM_MODEL=id [...] deep-review-dry-run.mjs owner/repo pr-number')
   process.exit(2)
 }
@@ -36,8 +38,12 @@ const get = async (path, accept = 'application/vnd.github+json') => {
 }
 const json = async path => (await get(path)).json()
 
-const pr = await json(`/pulls/${number}`)
-const all = await loadCompletePullRequestFiles(pr.changed_files, (page, size) =>
+const range = number.includes('...') ? await json(`/compare/${number}`) : null
+if (range?.files.length >= 300) throw new Error('GitHub lists at most 300 files for a comparison')
+const pr = range
+  ? {title: number, body: '', base: {sha: range.base_commit.sha}, head: {sha: range.commits.at(-1).sha}}
+  : await json(`/pulls/${number}`)
+const all = range?.files ?? await loadCompletePullRequestFiles(pr.changed_files, (page, size) =>
   json(`/pulls/${number}/files?per_page=${size}&page=${page}`))
 const skip = /^(?:dist|vendor)\/|(?:^|\/)(?:package-lock\.json|[^/]+\.(?:lock|wasm|min\.js))$/
 const reader = {
@@ -76,6 +82,7 @@ const result = await runDeepReview({
   unreviewable: [...input.noTextChange, ...input.dataTables, ...input.incomplete], repo: input.repo,
   readBaseFile: input.readBaseFile, guidelines: input.guidelines,
   maxContextTokens: (Number(env.LLM_CONTEXT_TOKENS) || 128000) - maxOutputTokens - 8000,
+  suggestFixes: env.SUGGEST_FIXES === '1',
   passes: env.DEEP_PASSES === '1' ? 1 : 2,
   language: env.REVIEW_LANGUAGE || 'en-US',
   log: message => console.error(message),

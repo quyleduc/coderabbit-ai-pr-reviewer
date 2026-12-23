@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {classifyShadowFailure, shadowOutcome} from '../src/shadow-errors.ts'
+import {classifyShadowFailure, shadowOutcome, stopsShadow} from '../src/shadow-errors.ts'
 
 test('classifies provider and validation failures with bounded codes', () => {
   const cases = [
@@ -40,4 +40,11 @@ test('a run that reviewed nothing is not reported as passed', () => {
   assert.equal(outcome('inconclusive', 2, 'provider_rate_limit'), 'warning')
   assert.equal(outcome('inconclusive', 0, 'no_eligible_files'), 'warning')
   assert.equal(outcome('inconclusive', 0, 'stale_pr'), 'warning')
+})
+
+test('one slow or odd answer does not end the run, a refused key does', () => {
+  for (const code of ['provider_transport_failed', 'provider_http_503', 'model_output_rejected', 'diff_validation_failed'])
+    assert.equal(stopsShadow(code), false, code)
+  for (const code of ['provider_rate_limit', 'provider_http_401', 'github_rate_limit', 'stale_pr'])
+    assert.equal(stopsShadow(code), true, code)
 })
