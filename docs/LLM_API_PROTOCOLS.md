@@ -73,6 +73,26 @@ function calling. The free hosted API is a trial service: its terms limit it to
 testing and evaluation, not production, and say not to send confidential
 information. Read them before using it on private code.
 
+## Gemini configuration
+
+Create a key in [Google AI Studio](https://aistudio.google.com/apikey) and save it as
+the repository secret `GEMINI_API_KEY`:
+
+```yaml
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+with:
+  llm_provider: gemini
+  openai_heavy_model: gemini-3.8-flash
+  openai_light_model: gemini-3.8-flash
+```
+
+Deep review uses Google's OpenAI-compatible endpoint with the same key; no other
+setting is needed. In December 2026 `gemini-3.8-flash` has a free tier. Its limits are
+shown only in [AI Studio](https://aistudio.google.com/rate-limit). Google uses free-tier
+content to improve its products, so do not use the free tier on private code.
+
 ## FreeModel configuration
 
 In a workflow that uses this Action:

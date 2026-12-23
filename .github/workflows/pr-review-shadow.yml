@@ -62,10 +62,13 @@ jobs:
           SHADOW_PR_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
           SHADOW_ALLOW_CLOSED: ${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'coderabbit-model-only' }}
           SHADOW_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'deep' }}
-          # A deep review takes about 7-14 requests; OpenRouter allows 50 free ones a day.
-          LLM_PROVIDER: ${{ secrets.NVIDIA_API_KEY != '' && 'nvidia' || 'openrouter' }}
-          LLM_API_PROTOCOL: auto
-          LLM_MODEL: ${{ secrets.NVIDIA_API_KEY != '' && 'nvidia/nemotron-3-ultra-550b-a55b' || 'nvidia/nemotron-3-ultra-550b-a55b:free' }}
+          # Free models, first choice first. One without a key is skipped, and a deep
+          # review moves on to the next one when a provider fails or runs out.
+          SHADOW_MODELS: >-
+            gemini=gemini-3.8-flash,
+            nvidia=nvidia/nemotron-3-ultra-550b-a55b,
+            openrouter=nvidia/nemotron-3-ultra-550b-a55b:free
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: node --experimental-strip-types scripts/live-pr-shadow.mjs

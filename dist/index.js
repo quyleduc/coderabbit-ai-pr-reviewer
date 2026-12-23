@@ -1978,7 +1978,9 @@ function resolveLlmConnection(provider, environment, baseUrl = '', requestedProt
     }
     const apiBaseUrl = provider === 'openai-compatible'
         ? trimmedBaseUrl
-        : trimmedBaseUrl || defaultBaseUrl;
+        : provider === 'gemini' && protocol === 'openai-chat-completions'
+            ? `${defaultBaseUrl}/openai`
+            : trimmedBaseUrl || defaultBaseUrl;
     if (!apiBaseUrl)
         throw new Error('OpenAI-compatible provider requires a base URL');
     if (!safeBaseUrl(apiBaseUrl))
@@ -4498,6 +4500,16 @@ function createAgentSession(options) {
             return openAiSession(options);
         case 'openai-responses':
             return responsesSession(options);
+        case 'gemini-generate-content':
+            // Google serves the same models over Chat Completions; tool calls carry
+            // their thought signatures there and are replayed unchanged.
+            return openAiSession({
+                ...options,
+                connection: {
+                    ...options.connection,
+                    apiBaseUrl: `${options.connection.apiBaseUrl.replace(/\/+$/, '')}/openai`
+                }
+            });
         default:
             throw new Error('Deep review does not support this LLM protocol');
     }

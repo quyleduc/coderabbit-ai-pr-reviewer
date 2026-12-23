@@ -1,17 +1,53 @@
 import {createAgentSession} from '../src/agent-llm.ts'
 import {collectDeepInput} from '../src/deep-collect.ts'
 import {runDeepReview} from '../src/deep-review.ts'
+import {resolveLlmConnection} from '../src/llm-provider.ts'
 import {classifyShadowFailure} from '../src/shadow-errors.ts'
 import {createGitHubReader} from './github-reader.mjs'
 
 const MAX_OUTPUT_TOKENS = 16000
 const CONTEXT_TOKENS = 128000
 
+/** Reads "provider=model,provider=model" and keeps the providers that have a key. */
+export function shadowCandidates(list, env) {
+  return list.split(',').map(entry => entry.trim()).filter(Boolean).flatMap(entry => {
+    const split = entry.indexOf('=')
+    const provider = entry.slice(0, split)
+    if (split < 1 || split === entry.length - 1) throw new Error('setup')
+    if (!env[provider.toUpperCase().replace(/-/g, '_') + '_API_KEY']?.trim()) return []
+    return [{provider, model: entry.slice(split + 1), connection: resolveLlmConnection(provider, env)}]
+  })
+}
+
+/** Tries the next provider when one fails, and returns the attempt that reviewed most. */
+export async function runShadowWithFallback(candidates, input) {
+  const failed = attempt => attempt.incompleteReasons.some(reason =>
+    /^(?:provider_|verification_incomplete)/.test(reason))
+  const score = attempt => attempt.filesReviewed * 2 +
+    (attempt.incompleteReasons.includes('verification_incomplete') ? 0 : 1)
+  const attempts = []
+  let best
+  for (const {provider, model, connection} of candidates) {
+    if (best && Date.now() > input.deadline) break
+    // Google limits free use per minute as well as per day, so waiting can help.
+    const result = {provider, model, ...await runShadowDeep({
+      ...input, connection, model, waitForRateLimit: provider === 'gemini'
+    })}
+    attempts.push({provider, model, filesReviewed: result.filesReviewed, incompleteReasons: result.incompleteReasons})
+    if (!best || score(result) > score(best)) best = result
+    if (!failed(result)) {
+      best = result
+      break
+    }
+  }
+  return {...best, attempts}
+}
+
 /**
  * The same review as `review_mode: deep`, without publishing. PR code is only
  * held in memory as text. Returned reasons are fixed codes plus file names.
  */
-export async function runShadowDeep({repository, token, pr, files, connection, model, deadline}) {
+export async function runShadowDeep({repository, token, pr, files, connection, model, deadline, waitForRateLimit = false}) {
   const reasons = new Set()
   const input = await collectDeepInput({
     reader: createGitHubReader(repository, token),
@@ -27,7 +63,8 @@ export async function runShadowDeep({repository, token, pr, files, connection, m
     createSession: (system, tools) => {
       const session = createAgentSession({
         connection, model, system, tools, maxOutputTokens: MAX_OUTPUT_TOKENS,
-        timeoutMs: 300000, retries: 1, retryRateLimits: false
+        timeoutMs: 300000, retries: waitForRateLimit ? 2 : 1,
+        retryRateLimits: waitForRateLimit, rateLimitDelayMs: 60000
       })
       return {...session, next: async () => {
         if (Date.now() > deadline) throw new Error('time_limit')

@@ -135,6 +135,8 @@ export function resolveLlmConnection(
   const apiBaseUrl =
     provider === 'openai-compatible'
       ? trimmedBaseUrl
+      : provider === 'gemini' && protocol === 'openai-chat-completions'
+      ? `${defaultBaseUrl}/openai`
       : trimmedBaseUrl || defaultBaseUrl
   if (!apiBaseUrl)
     throw new Error('OpenAI-compatible provider requires a base URL')

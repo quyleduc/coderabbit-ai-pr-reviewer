@@ -35,7 +35,7 @@ globalThis.fetch = async (url, init = {}) => {
     if (pathname.includes('/git/trees/')) return json({tree: []})
     return json({}, 404)
   }
-  if (process.env.FAKE_STATUS) return json({error: 'secret provider text'}, Number(process.env.FAKE_STATUS))
+  if (process.env.FAKE_STATUS && (!process.env.FAKE_HOST || hostname === process.env.FAKE_HOST)) return json({error: 'secret provider text'}, Number(process.env.FAKE_STATUS))
   const name = JSON.parse(init.body).tools.map(tool => tool.function.name).find(tool => answers[tool])
   const input = answers[name](name === 'submit_review' && reviews++)
   return json({choices: [{finish_reason: 'tool_calls', message: {content: null, tool_calls: [
