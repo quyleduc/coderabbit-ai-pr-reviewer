@@ -7,12 +7,13 @@ import {loadCompletePullRequestFiles, verifyPullRequestPatch} from '../src/pr-fi
 import {resolveLlmConnection} from '../src/llm-provider.ts'
 import {requestLlmText} from '../src/llm-adapters.ts'
 import {classifyShadowFailure, shadowOutcome, stopsShadow} from '../src/shadow-errors.ts'
+import {runShadowDeep} from './shadow-deep.mjs'
 
 const MAX_FILES = 20
 const MAX_HUNKS = 100
 const MAX_PATCH_BYTES = 65536
 const MAX_FINDINGS = 50
-// The job is killed after 30 minutes, which would lose the report.
+// The job is killed after 45 minutes, which would lose the report.
 const MAX_RUN_MS = 20 * 60000
 const MAX_FAILURES_IN_A_ROW = 3
 const FIXED_SYSTEM =
@@ -83,11 +84,14 @@ async function main() {
     initial.changed_files,
     (page, perPage) => api(prPath + '/files?per_page=' + perPage + '&page=' + page)
   )
+  const deep = env.SHADOW_MODE === 'deep'
   const eligible = files.filter(file => !generated.test(file.filename))
   const result = {
     schemaVersion: 1,
     repository,
     pullRequest: number,
+    mode: deep ? 'deep' : 'fast',
+    model: env.LLM_MODEL || 'glm-5.3-flash',
     baseSha: initial.base.sha,
     headSha: initial.head.sha,
     status: 'complete',
@@ -115,7 +119,12 @@ async function main() {
     let totalHunks = 0
     let failures = 0
     const deadline = Date.now() + MAX_RUN_MS
-    for (const file of eligible) {
+    if (deep) {
+      Object.assign(result, await runShadowDeep({
+        repository, token, pr: initial, files: eligible, connection, model, deadline
+      }))
+    }
+    for (const file of deep ? [] : eligible) {
       if (Date.now() > deadline) {
         result.incompleteReasons.push('time_limit')
         break
@@ -189,6 +198,8 @@ async function main() {
     '',
     '**Status:** ' + result.status,
     '',
+    '**Mode:** ' + result.mode + ', ' + escape(result.model),
+    '',
     '**Scope:** PR #' + number + ' at head ' + result.headSha,
     '',
     '**Coverage:** ' + result.filesReviewed + ' / ' + eligible.length +
@@ -207,9 +218,9 @@ async function main() {
   ]
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n')
   console.log(JSON.stringify({
-    status: result.status, filesFetched: result.filesFetched,
+    mode: result.mode, status: result.status, filesFetched: result.filesFetched,
     filesReviewed: result.filesReviewed, hunksReviewed: result.hunksReviewed,
-    findings: result.findings.length,
+    findings: result.findings.length, minor: result.minor?.length, rejected: result.rejected, usage: result.usage,
     incompleteReasons: result.incompleteReasons
   }))
   // Reasons may hold file names, so only their fixed code reaches the annotation.

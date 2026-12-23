@@ -16,6 +16,7 @@ import {collectDeepInput} from '../src/deep-collect.ts'
 import {runDeepReview} from '../src/deep-review.ts'
 import {resolveLlmConnection} from '../src/llm-provider.ts'
 import {loadCompletePullRequestFiles} from '../src/pr-files.ts'
+import {createGitHubReader} from './github-reader.mjs'
 
 const env = process.env
 const [repository = '', number = ''] = process.argv.slice(2)
@@ -27,16 +28,7 @@ const connection = env.PLAN ? null : resolveLlmConnection(
   env.LLM_PROVIDER || 'openai-compatible', env, env.LLM_BASE_URL || '', env.LLM_API_PROTOCOL || 'auto'
 )
 
-const get = async (path, accept = 'application/vnd.github+json') => {
-  const response = await fetch(`https://api.github.com/repos/${repository}${path}`, {
-    headers: {accept, ...(env.GITHUB_TOKEN ? {authorization: `Bearer ${env.GITHUB_TOKEN}`} : {})},
-    signal: AbortSignal.timeout(120000)
-  })
-  if (response.status === 404 && path.startsWith('/contents/')) return null
-  if (!response.ok) throw new Error(`GitHub HTTP ${response.status} for ${path.split('?')[0]}`)
-  return response
-}
-const json = async path => (await get(path)).json()
+const {json, ...reader} = createGitHubReader(repository, env.GITHUB_TOKEN)
 
 const range = number.includes('...') ? await json(`/compare/${number}`) : null
 if (range?.files.length >= 300) throw new Error('GitHub lists at most 300 files for a comparison')
@@ -46,17 +38,6 @@ const pr = range
 const all = range?.files ?? await loadCompletePullRequestFiles(pr.changed_files, (page, size) =>
   json(`/pulls/${number}/files?per_page=${size}&page=${page}`))
 const skip = /^(?:dist|vendor)\/|(?:^|\/)(?:package-lock\.json|[^/]+\.(?:lock|wasm|min\.js))$/
-const reader = {
-  archive: async sha => new Uint8Array(await (await get(`/tarball/${sha}`)).arrayBuffer()),
-  mergeBase: async (base, head) => (await json(`/compare/${base}...${head}?per_page=1`)).merge_base_commit.sha,
-  blobs: async sha => {
-    const {tree, truncated} = await json(`/git/trees/${sha}?recursive=1`)
-    return truncated ? null : new Map(tree.filter(entry => entry.type === 'blob').map(entry => [entry.path, entry.sha]))
-  },
-  content: async (path, sha) =>
-    (await get(`/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${sha}`,
-      'application/vnd.github.raw+json'))?.text() ?? null
-}
 const input = await collectDeepInput({
   reader, selected: all.filter(file => !skip.test(file.filename)), baseSha: pr.base.sha, headSha: pr.head.sha,
   maxFiles: 0, warn: message => console.error(message)

@@ -28,6 +28,7 @@ export function classifyShadowFailure(error: unknown): string {
 
   if (message === 'github_rate_limit') return 'github_rate_limit'
   if (message === 'stale_pr') return 'stale_pr'
+  if (message === 'time_limit') return 'time_limit'
 
   const http = /^(?:LLM|OpenAI) HTTP (\d{3})$/.exec(message)
   if (http) {
