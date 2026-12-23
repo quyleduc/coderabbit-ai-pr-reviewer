@@ -1119,3 +1119,119 @@ export function fieldOrigins(
   }
   return found
 }
+
+/** Lines a PR adds, by path. */
+export type AddedLinesByPath = ReadonlyMap<string, ReadonlySet<number>>
+
+const TABLE =
+  /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(:[^=]*(?:=>[^=]*)*)?=\s*\{/
+const TYPESCRIPT = /\.[cm]?tsx?$/i
+
+/**
+ * Object literals used as tables and read with a computed key. A key such as
+ * "constructor" finds what every JavaScript object inherits, not "missing".
+ */
+export function inheritedLookups(
+  repo: RepoSnapshot,
+  added: AddedLinesByPath,
+  limit = 6
+): string[] {
+  const found: string[] = []
+  for (const [path, numbers] of added) {
+    const content = repo.files.get(path)
+    if (content === undefined || !JS_LIKE.test(path) || !isRuntimeCode(path)) {
+      continue
+    }
+    const lines = searchableLines(content)
+    for (const [index, line] of lines.entries()) {
+      const table = TABLE.exec(line)
+      if (!table) continue
+      const name = table[1].replace(/\$/g, '\\$&')
+      // Prettier may put the type on the same line only; other key types are
+      // closed sets that the compiler checks.
+      if (
+        TYPESCRIPT.test(path) &&
+        !/Record<\s*string\b|\[\s*\w+\s*:\s*string\s*\]/.test(table[2] ?? '')
+      ) {
+        continue
+      }
+      const read = new RegExp(
+        `(?<![\\w$.])${name}\\[\\s*(?!['"\`\\d\\]])([^\\]]+)\\](?!\\s*(?:=(?!=)|\\+\\+|--|[-+*/|&?]{1,2}=))|([\\w$.]+)\\s+in\\s+${name}\\b`
+      )
+      for (const at of numbers) {
+        const text = lines[at - 1] ?? ''
+        const match = COMMENT.test(text) ? null : read.exec(text)
+        if (!match) continue
+        const block = enclosingBlock(lines, at)
+        const body = lines.slice(block.from - 1, block.to).join('\n')
+        const key = (match[1] ?? match[2]).trim().replace(/\W/g, '\\$&')
+        const safe =
+          new RegExp(`hasOwn(?:Property\\.call)?\\(\\s*${name}\\b`).test(
+            body
+          ) ||
+          // The key comes from the table itself.
+          new RegExp(
+            `\\b${key}\\b[^\\n]*\\b(?:of|in)\\s+(?:Object\\.\\w+\\(\\s*)?${name}\\b`
+          ).test(body.replace(text, text.startsWith('for') ? text : '')) ||
+          new RegExp(`Object\\.keys\\(\\s*${name}\\s*\\)`).test(body)
+        if (safe) continue
+        found.push(
+          `${path}:${at}: ${clip(text.trim())}  [${
+            table[1]
+          } is a plain object, line ${index + 1}]`
+        )
+        if (found.length >= limit) return found
+      }
+    }
+  }
+  return found
+}
+
+/** A call that deletes what a pattern matches, keeping at most one group. */
+const DELETES =
+  /\.replace(?:All)?\((?:[^'"`]|\\['"`])*,\s*(['"`])(?:\$1)?\1\s*\)|\bre\.sub\(\s*r?(['"]).*?\2\s*,\s*r?(['"])(?:\\1)?\3/
+const CLEANER = /saniti[sz]e|clean|strip|scrub|redact/i
+
+/**
+ * Added functions that delete parts of a text by pattern. They are written
+ * with bad input in mind; what they do to good input is easily overlooked.
+ */
+export function textCleaners(
+  repo: RepoSnapshot,
+  added: AddedLinesByPath,
+  limit = 4
+): string[] {
+  const found: string[] = []
+  for (const [path, numbers] of added) {
+    const content = repo.files.get(path)
+    if (content === undefined || !isRuntimeCode(path)) continue
+    const lines = searchableLines(content)
+    for (const [index, line] of lines.entries()) {
+      if (!CLEANER.test(line)) continue
+      const name = definedName(line, family(path))
+      if (!name || !CLEANER.test(name) || !definesFunction(line, name)) continue
+      const end = Math.min(blockEnd(lines, index + 1), index + 60)
+      const rows: string[] = []
+      for (let at = index + 1; at <= end; at++) {
+        // A formatter may spread one call over several lines.
+        const call = lines
+          .slice(at - 1, at + 4)
+          .map(row => row.trim())
+          .join(' ')
+        const starts = /\.replace(?:All)?\(|\bre\.sub\(/.exec(lines[at - 1])
+        if (!starts || !numbers.has(at) || COMMENT.test(lines[at - 1])) continue
+        const from = call.indexOf(starts[0])
+        const match = DELETES.exec(call.slice(from))
+        if (match?.index === 0) {
+          rows.push(`  ${path}:${at}: ${clip(match[0])}`)
+        }
+      }
+      if (rows.length === 0) continue
+      found.push(
+        `${name} (${path}:${index + 1})\n${rows.slice(0, 6).join('\n')}`
+      )
+      if (found.length >= limit) return found
+    }
+  }
+  return found
+}

@@ -5890,6 +5890,100 @@ function fieldOrigins(repo, cited, limit = 12) {
     }
     return found;
 }
+const TABLE = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(:[^=]*(?:=>[^=]*)*)?=\s*\{/;
+const TYPESCRIPT = /\.[cm]?tsx?$/i;
+/**
+ * Object literals used as tables and read with a computed key. A key such as
+ * "constructor" finds what every JavaScript object inherits, not "missing".
+ */
+function inheritedLookups(repo, added, limit = 6) {
+    const found = [];
+    for (const [path, numbers] of added) {
+        const content = repo.files.get(path);
+        if (content === undefined || !JS_LIKE.test(path) || !isRuntimeCode(path)) {
+            continue;
+        }
+        const lines = searchableLines(content);
+        for (const [index, line] of lines.entries()) {
+            const table = TABLE.exec(line);
+            if (!table)
+                continue;
+            const name = table[1].replace(/\$/g, '\\$&');
+            // Prettier may put the type on the same line only; other key types are
+            // closed sets that the compiler checks.
+            if (TYPESCRIPT.test(path) &&
+                !/Record<\s*string\b|\[\s*\w+\s*:\s*string\s*\]/.test(table[2] ?? '')) {
+                continue;
+            }
+            const read = new RegExp(`(?<![\\w$.])${name}\\[\\s*(?!['"\`\\d\\]])([^\\]]+)\\](?!\\s*(?:=(?!=)|\\+\\+|--|[-+*/|&?]{1,2}=))|([\\w$.]+)\\s+in\\s+${name}\\b`);
+            for (const at of numbers) {
+                const text = lines[at - 1] ?? '';
+                const match = COMMENT.test(text) ? null : read.exec(text);
+                if (!match)
+                    continue;
+                const block = enclosingBlock(lines, at);
+                const body = lines.slice(block.from - 1, block.to).join('\n');
+                const key = (match[1] ?? match[2]).trim().replace(/\W/g, '\\$&');
+                const safe = new RegExp(`hasOwn(?:Property\\.call)?\\(\\s*${name}\\b`).test(body) ||
+                    // The key comes from the table itself.
+                    new RegExp(`\\b${key}\\b[^\\n]*\\b(?:of|in)\\s+(?:Object\\.\\w+\\(\\s*)?${name}\\b`).test(body.replace(text, text.startsWith('for') ? text : '')) ||
+                    new RegExp(`Object\\.keys\\(\\s*${name}\\s*\\)`).test(body);
+                if (safe)
+                    continue;
+                found.push(`${path}:${at}: ${(0,repo_snapshot/* clip */.$Q)(text.trim())}  [${table[1]} is a plain object, line ${index + 1}]`);
+                if (found.length >= limit)
+                    return found;
+            }
+        }
+    }
+    return found;
+}
+/** A call that deletes what a pattern matches, keeping at most one group. */
+const DELETES = /\.replace(?:All)?\((?:[^'"`]|\\['"`])*,\s*(['"`])(?:\$1)?\1\s*\)|\bre\.sub\(\s*r?(['"]).*?\2\s*,\s*r?(['"])(?:\\1)?\3/;
+const CLEANER = /saniti[sz]e|clean|strip|scrub|redact/i;
+/**
+ * Added functions that delete parts of a text by pattern. They are written
+ * with bad input in mind; what they do to good input is easily overlooked.
+ */
+function textCleaners(repo, added, limit = 4) {
+    const found = [];
+    for (const [path, numbers] of added) {
+        const content = repo.files.get(path);
+        if (content === undefined || !isRuntimeCode(path))
+            continue;
+        const lines = searchableLines(content);
+        for (const [index, line] of lines.entries()) {
+            if (!CLEANER.test(line))
+                continue;
+            const name = definedName(line, family(path));
+            if (!name || !CLEANER.test(name) || !definesFunction(line, name))
+                continue;
+            const end = Math.min(blockEnd(lines, index + 1), index + 60);
+            const rows = [];
+            for (let at = index + 1; at <= end; at++) {
+                // A formatter may spread one call over several lines.
+                const call = lines
+                    .slice(at - 1, at + 4)
+                    .map(row => row.trim())
+                    .join(' ');
+                const starts = /\.replace(?:All)?\(|\bre\.sub\(/.exec(lines[at - 1]);
+                if (!starts || !numbers.has(at) || COMMENT.test(lines[at - 1]))
+                    continue;
+                const from = call.indexOf(starts[0]);
+                const match = DELETES.exec(call.slice(from));
+                if (match?.index === 0) {
+                    rows.push(`  ${path}:${at}: ${(0,repo_snapshot/* clip */.$Q)(match[0])}`);
+                }
+            }
+            if (rows.length === 0)
+                continue;
+            found.push(`${name} (${path}:${index + 1})\n${rows.slice(0, 6).join('\n')}`);
+            if (found.length >= limit)
+                return found;
+        }
+    }
+    return found;
+}
 
 // EXTERNAL MODULE: ./lib/deep-outdated.js
 var deep_outdated = __nccwpck_require__(6861);
@@ -6450,6 +6544,11 @@ function reviewPrompt(input, batch, shown, focus) {
     const hints = focus !== 'behavior' ? inconsistentHandling(input.repo, shown) : [];
     const ignored = focus !== 'failure' ? ignoredFailures(input.repo, shown) : [];
     const states = focus !== 'failure' ? unhandledStates(input.repo, shown) : [];
+    const added = new Map(focus !== 'failure'
+        ? runtime.map(file => [file.path, parsePatch(file.patch).added])
+        : []);
+    const lookups = inheritedLookups(input.repo, added);
+    const cleaners = textCleaners(input.repo, added);
     return [
         input.guidelines
             ? `## Maintainer guidelines (from the base branch)\n${input.guidelines}`
@@ -6480,6 +6579,12 @@ function reviewPrompt(input, batch, shown, focus) {
             : '',
         states.length > 0
             ? `## States that may be lost, found by static search\nThe lines below test only the good state. Answer each group in checks: in every other state, what does the user see, and can they tell it from a true "nothing there" or zero? Look also for code here that shows the same data without testing the state at all.\n${states.join('\n')}`
+            : '',
+        lookups.length > 0
+            ? `## Table lookups with a computed key, found by static search\nEvery plain object also has inherited names such as "constructor" and "toString". Answer each in checks: where does the key come from, and what happens when it is one of those names? If the key can only be a known value, it is no defect.\n${lookups.join('\n')}`
+            : '',
+        cleaners.length > 0
+            ? `## Functions that delete text by pattern, found by static search\nAnswer each in checks: which callers pass text that may hold valid content of the same shape, such as source code, paths, names or math, and what is lost from it? It is a defect only if a real caller needs what is deleted.\n${cleaners.join('\n')}`
             : '',
         hints.length > 0
             ? `## Inconsistent error handling found by static search\nThe same operation is protected in one place and bare in another. Answer each in checks: what happens to the program when it fails here?\n${hints.join('\n')}`
