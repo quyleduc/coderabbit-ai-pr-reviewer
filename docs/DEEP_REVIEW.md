@@ -51,8 +51,11 @@ precision has not been measured yet.
    announced behavior is not reported as a defect. It has to trace the trigger first and quote
    real source lines as proof; without them the finding is dropped. Rejected, repeated and low-confidence ones
    are dropped. Minor ones, and ones nothing in the repository can set off, are only
-   listed in the summary. Code without a caller cannot be rated high. If
-   this step fails, findings are posted with a "Not independently verified" note.
+   listed in the summary. Code without a caller cannot be rated high.
+   The prompt also lists, from a text search, where each function named in a finding is
+   really used, so an invented call can be refuted without another turn. If no model can
+   finish this step, the findings are listed in the summary as unverified instead of being
+   posted as comments, and the commit is not marked as reviewed.
 6. With `deep_suggest_fixes: 'true'` (off by default), a finding may carry a fix for at most 10 added lines, shown as a GitHub suggestion that
    can be committed with one click. It is posted only if it passes static checks (range,
    balanced brackets, no hidden characters) and the second session confirms it. Otherwise

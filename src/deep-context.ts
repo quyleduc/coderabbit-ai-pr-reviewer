@@ -13,6 +13,7 @@ const SMALL_FILE_LINES = 120
 const MAX_DEFINITION_LINES = 40
 const MAX_CALLERS = 8
 const MAX_SYMBOLS = 60
+const MAX_PLACES = 400
 
 const CODE =
   /\.(?:c|h|cc|cpp|cxx|hh|hpp|ino|py|pyi|[cm]?[jt]sx?|go|rs|java|kt|cs|swift|rb|php|scala|lua|sh|vue|svelte)$/i
@@ -298,6 +299,15 @@ function classify(line: string, name: string, language: string): Kind {
   ) {
     return trimmed.endsWith(';') ? 'declaration' : 'definition'
   }
+  // A class method whose signature may continue on the next line.
+  if (
+    language === 'js' &&
+    new RegExp(
+      `^(?:(?:public|private|protected|static|override|async|get|set)\\s+)+\\*?${name}\\s*(?:<[^(]*>)?\\(`
+    ).test(trimmed)
+  ) {
+    return 'definition'
+  }
   // Method shorthand.
   return language === 'js' &&
     !KEYWORDS.has(name) &&
@@ -338,7 +348,7 @@ function locate(
         if (!names.has(name) || seen.has(name)) continue
         seen.add(name)
         const places = found.get(name) ?? []
-        if (places.length < 400) {
+        if (places.length < MAX_PLACES) {
           places.push({
             path,
             line: index + 1,
@@ -601,6 +611,147 @@ export function hasCaller(
     )
   }
   return undefined
+}
+
+const MAX_CLAIM_FUNCTIONS = 8
+const MAX_CLAIM_USES = 8
+const MAX_CLAIM_PAIRS = 10
+
+const definesFunction = (line: string, name: string): boolean =>
+  new RegExp(
+    `\\b${name}\\s*(?:<[^(]*>)?\\(|\\b${name}\\b[^=]*=\\s*(?:async\\b|function\\b|\\(|\\w+\\s*=>)`
+  ).test(line)
+
+/** The innermost function around a line, also when its signature is split. */
+function functionAround(
+  lines: readonly string[],
+  at: number,
+  language: string
+): string | undefined {
+  for (const header of headersAround(lines, at)) {
+    let head = header
+    if (/^\s*\)/.test(lines[head - 1])) {
+      const depth = indent(lines[head - 1])
+      do head--
+      while (
+        head > 1 &&
+        !(indent(lines[head - 1]) <= depth && lines[head - 1].trim())
+      )
+    }
+    const line = lines[head - 1] ?? ''
+    const name = definedName(line, language)
+    if (name && definesFunction(line, name)) return name
+  }
+  return undefined
+}
+
+/**
+ * Where the functions named in findings are really used. Models state calls
+ * that do not exist, and a text search settles that without a model turn.
+ */
+export function callFacts(
+  repo: RepoSnapshot,
+  findings: readonly string[]
+): string {
+  const named = findings.map(
+    text =>
+      new Set(
+        // Plain words are no function names; "retry" or "file" would mislead.
+        (text.match(/[A-Za-z_]\w{3,}/g) ?? []).filter(
+          name => /[a-z\d][A-Z]|\w_\w/.test(name) && !KEYWORDS.has(name)
+        )
+      )
+  )
+  const files = new Map<string, string[]>()
+  const linesOf = (path: string): string[] => {
+    const lines = files.get(path) ?? sourceLines(repo.files.get(path) ?? '')
+    files.set(path, lines)
+    return lines
+  }
+  const facts = new Map<
+    string,
+    {path: string; body: Range; uses: Place[]; rows: string[]}
+  >()
+  const all = new Set(named.flatMap(names => [...names]))
+  for (const [name, places] of locate(repo, all)) {
+    if (facts.size >= MAX_CLAIM_FUNCTIONS) break
+    const runtime = places.filter(place => isRuntimeCode(place.path))
+    const textAt = (place: Place): string => linesOf(place.path)[place.line - 1]
+    const defined = runtime.filter(place => place.kind === 'definition')
+    // Several things of one name cannot be told apart by text.
+    if (
+      defined.length !== 1 ||
+      !definesFunction(textAt(defined[0]), name) ||
+      places.length >= MAX_PLACES ||
+      runtime.some(
+        place =>
+          place.kind === 'use' &&
+          new RegExp(`\\b${name}\\??\\s*(?::|=(?!=))`).test(textAt(place))
+      )
+    ) {
+      continue
+    }
+    const {path, line} = defined[0]
+    const uses = runtime.filter(place => {
+      if (place.kind !== 'use') return false
+      const lines = linesOf(place.path)
+      const top = headersAround(lines, place.line).pop() ?? place.line
+      return !/^\s*(?:import\b|from\b|#\s*include\b|export\s*(?:type\s*)?\{)/.test(
+        lines[top - 1]
+      )
+    })
+    facts.set(name, {
+      path,
+      body: {from: line, to: blockEnd(linesOf(path), line)},
+      uses,
+      rows: uses.slice(0, MAX_CLAIM_USES).map(place => {
+        const user = functionAround(
+          linesOf(place.path),
+          place.line,
+          family(place.path)
+        )
+        return `- ${place.path}:${place.line}${
+          user ? ` in ${user}` : ''
+        }: ${clip(textAt(place).trim())}`
+      })
+    })
+  }
+  const mentions = (user: string, name: string): boolean => {
+    const {path, body} = facts.get(user)!
+    return facts
+      .get(name)!
+      .uses.some(
+        use => use.path === path && use.line >= body.from && use.line <= body.to
+      )
+  }
+  const apart = new Set<string>()
+  for (const names of named) {
+    const known = [...facts.keys()].filter(name => names.has(name))
+    for (const [index, a] of known.entries()) {
+      for (const b of known.slice(index + 1)) {
+        if (!mentions(a, b) && !mentions(b, a)) apart.add(`${a} / ${b}`)
+      }
+    }
+  }
+  const parts = [...facts].map(([name, {path, body, uses, rows}]) =>
+    [
+      `${name} (${path}:${body.from}) ${
+        uses.length > 0 ? 'is used at:' : 'is not used outside tests.'
+      }`,
+      ...rows,
+      ...(uses.length > rows.length
+        ? [`[${uses.length - rows.length} more, see find_symbol]`]
+        : [])
+    ].join('\n')
+  )
+  if (apart.size > 0) {
+    parts.push(
+      `Neither function mentions the other: ${[...apart]
+        .slice(0, MAX_CLAIM_PAIRS)
+        .join('; ')}`
+    )
+  }
+  return parts.join('\n')
 }
 
 /** Names too common to say anything about error handling. */

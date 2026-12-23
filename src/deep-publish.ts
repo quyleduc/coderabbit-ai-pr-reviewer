@@ -228,7 +228,12 @@ export async function deepReview(
     posted,
     formatReviewCommentBody
   )
-  const {selected, omitted} = selectTopFindings(fresh, MAX_DEEP_FINDINGS)
+  // About half of unchecked findings are wrong, so they do not become comments.
+  const {selected, omitted} = selectTopFindings(
+    fresh.filter(finding => finding.verified),
+    MAX_DEEP_FINDINGS
+  )
+  const unchecked = fresh.filter(finding => !finding.verified)
   for (const finding of selected) {
     await commenter.bufferReviewComment(
       finding.path,
@@ -252,6 +257,12 @@ export async function deepReview(
       retired > 0 ? `* Earlier comments now outdated: ${retired}` : '',
       result.invalid > 0 ? `* Dropped, no source match: ${result.invalid}` : '',
       omitted > 0 ? `* Over the limit of ${MAX_DEEP_FINDINGS}: ${omitted}` : '',
+      listSection(
+        'Could not be verified, may be wrong; run the review again',
+        unchecked.map(finding => finding.brief),
+        400,
+        rows
+      ),
       listSection(
         'Minor points, not posted as comments',
         result.minor,
@@ -312,7 +323,9 @@ export async function deepReview(
       summary,
       fitSections(render),
       `${SHORT_SUMMARY_START_TAG}${summary}\n${SHORT_SUMMARY_END_TAG}`,
-      complete && published ? job.completionMarker : job.previousCommitsBlock
+      complete && published && unchecked.length === 0
+        ? job.completionMarker
+        : job.previousCommitsBlock
     ]
       .filter(part => part !== '')
       .join('\n\n'),
