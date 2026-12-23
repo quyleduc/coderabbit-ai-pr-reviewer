@@ -67,7 +67,7 @@ export async function smokeReadOnlyPullRequest({
       throw new Error('Invalid or malformed diff patch: ' + file.filename +
         ' (' + index.reason + ')')
     }
-    if (index.hunks.length > 20) {
+    if (index.hunks.length > 100) {
       throw new Error('Too many hunks in file, exceeds smoke safety limit: ' + file.filename)
     }
 

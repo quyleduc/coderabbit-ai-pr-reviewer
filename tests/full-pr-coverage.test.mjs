@@ -75,12 +75,12 @@ test('duplicate GitHub file entries cannot produce false coverage', async () => 
   ]), /duplicate|filename/i)
 })
 
-test('more than 20 hunks cannot be silently skipped', async () => {
-  const patch = Array.from({length: 21}, (_, i) =>
-    '@@ -' + (i + 1) + ' +' + (i + 1) + ' @@\n-x\n+y\n').join('')
-  await assert.rejects(run([
-    {filename: 'src/large.c', patch, additions: 21, deletions: 21}
-  ]), /too many|limit|hunks/i)
+test('up to 100 hunks are all checked, more cannot be silently skipped', async () => {
+  const large = count => ({filename: 'src/large.c', additions: count, deletions: count,
+    patch: Array.from({length: count}, (_, i) =>
+      '@@ -' + (i + 1) + ' +' + (i + 1) + ' @@\n-x\n+y\n').join('')})
+  assert.equal((await run([large(100)])).reviewedHunks, 100)
+  await assert.rejects(run([large(101)]), /too many hunks/i)
 })
 
 test('changed SHA after page traversal prevents any success', async () => {
