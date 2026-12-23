@@ -19,7 +19,7 @@ export interface LlmTextRequest extends LlmConnection {
   retries?: number
   retryRateLimits?: boolean
   retryEmptyOutput?: boolean
-  /** Shortest wait after HTTP 429 when the server sends no Retry-After. */
+  /** Shortest wait after HTTP 429 or 503 (overloaded) when the server sends no Retry-After. */
   rateLimitDelayMs?: number
   fetcher?: ResponsesRequest['fetcher']
   delay?: ResponsesRequest['delay']
@@ -131,7 +131,7 @@ export async function postJson<T = string>(
         const backoff = Math.min(1000 * 2 ** attempt, 10000)
         const asked = Number(response.headers?.get?.('retry-after')) * 1000
         await delay(
-          response.status !== 429
+          response.status !== 429 && response.status !== 503
             ? backoff
             : asked > 0
             ? Math.min(Math.max(asked, backoff), 120000)

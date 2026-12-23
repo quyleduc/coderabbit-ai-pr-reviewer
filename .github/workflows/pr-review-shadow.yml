@@ -66,6 +66,7 @@ jobs:
           # review moves on to the next one when a provider fails or runs out.
           SHADOW_MODELS: >-
             gemini=gemini-3.8-flash,
+            gemini=gemini-3.6-flash,
             nvidia=nvidia/nemotron-3-ultra-550b-a55b,
             openrouter=nvidia/nemotron-3-ultra-550b-a55b:free
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

@@ -18,8 +18,8 @@
 
 - Provider errors, rate limits, timeouts, incomplete file lists, oversized diffs, and invalid model output produce an inconclusive result. The job fails if no file was reviewed and shows a warning if only some were.
 - Do not treat missing or invalid output as a clean verdict.
-- Retry transient transport failures at most once with bounded backoff. Do not retry HTTP 429 for free-tier providers, except Gemini, whose free limits also reset every minute: wait a minute, at most twice.
-- In deep mode, start the review again with the next configured provider when one fails. The report lists every attempt.
+- Retry transient transport failures at most once with bounded backoff. Do not retry HTTP 429 for free-tier providers, except Gemini, whose free limits also reset every minute: wait a minute, at most three times. Do the same when it is overloaded (HTTP 503).
+- In deep mode, start the review again with the next configured model when one fails. The report lists every attempt.
 - Never log API keys, prompts, raw provider responses, or untrusted PR text. Store only validated findings and bounded error codes in artifacts.
 
 ## Promotion gates
