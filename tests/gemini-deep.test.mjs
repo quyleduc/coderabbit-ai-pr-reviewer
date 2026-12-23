@@ -51,3 +51,20 @@ test('an overloaded server gets the long wait, other server errors the short one
     assert.deepEqual(waits, [wait])
   }
 })
+
+test('a rate limit waits as long as Google asks, and a used-up day does not wait', async () => {
+  const limited = seconds => new Response(JSON.stringify([{error: {code: 429, details: [{retryDelay: `${seconds}s`}]}}]), {status: 429})
+  const ask = async seconds => {
+    const waits = []
+    const session = createAgentSession({
+      connection: resolveLlmConnection('gemini', {GEMINI_API_KEY: 'k'}),
+      model: 'm', system: 's', tools: [], maxOutputTokens: 100, retries: 2, rateLimitDelayMs: 60000,
+      delay: async ms => { waits.push(ms) }, fetcher: async () => limited(seconds)
+    })
+    session.addUser('go')
+    await assert.rejects(session.next(), /LLM HTTP 429/)
+    return waits
+  }
+  assert.deepEqual(await ask('41.5'), [41500, 41500])
+  assert.deepEqual(await ask('20110'), [])
+})

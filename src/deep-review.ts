@@ -55,6 +55,8 @@ const REVIEW_TURNS = 8
 // Room to read again after a verdict came back without proof.
 const VERIFY_TURNS = 6
 const REVIEW_READ_TURNS = 3
+// The cited code is in the prompt; some models would fetch files one by one.
+const VERIFY_READ_TURNS = 2
 /** Below this the verifier itself says that a step was assumed. */
 const MIN_CONFIDENCE = 70
 const REVIEW_READ_CHARS = 90000
@@ -89,7 +91,7 @@ export interface DeepReviewInput {
   concurrency?: number
   /** Lets the model propose one-click fixes; needs a strong model. */
   suggestFixes?: boolean
-  /** 2 adds a pass that only looks at failure paths. */
+  /** 2 gives failure paths a session of their own; 1 asks for both at once. */
   passes: 1 | 2
   // eslint-disable-next-line no-unused-vars
   createSession: (system: string, tools: readonly ToolSpec[]) => AgentSession
@@ -275,7 +277,11 @@ const submitReview = (fixes: boolean): ToolSpec => ({
         result: text('The code that prevents it, or "defect"')
       })
     },
-    summary: text('What the change does and how risky it is, 2-5 sentences'),
+    // Models named a defect in the summary and then forgot to submit it.
+    // eslint-disable-next-line camelcase
+    defect_count: integer(
+      'How many different defects you established; each needs its own finding'
+    ),
     findings: {
       type: 'array',
       items: object(
@@ -313,7 +319,8 @@ const submitReview = (fixes: boolean): ToolSpec => ({
           'support'
         ]
       )
-    }
+    },
+    summary: text('What the change does and how risky it is, 2-5 sentences')
   })
 })
 
@@ -391,7 +398,13 @@ Only what happens when something outside this code misbehaves. If the changed co
 1. List every place the changed code meets the outside: devices, files, network, other processes, OS or library calls, parsers, user or third-party data.
 2. For each, take the realistic failures: it raises, returns nothing, returns an unexpected type or a partial result, blocks, or disappears halfway.
 3. Follow each failure up through every caller, including unchanged ones, to where it is handled. Check each call site separately: one call inside a try block says nothing about the next.
-4. It is a defect when it escapes to a place that promised to survive it, when one bad item discards all the good ones, when it is reported as success, or when a resource or state is left broken.`
+4. It is a defect when it escapes to a place that promised to survive it, when one bad item discards all the good ones, when it is reported as success, or when a resource or state is left broken.`,
+  // One session for both: used when requests are scarce.
+  both: `## Your focus
+First, correctness in normal use: logic, boundaries, contracts between caller and callee, changed or removed behavior, state and concurrency.
+For values with a range, walk the code with the lowest value, the highest value and both sides of each threshold, down to what the user finally sees. Check a call whose result is ignored: what if it reports failure? Compare numbers and rules in comments and documents with the code.
+Then failures: for each place where the changed code meets devices, files, network, other processes, OS or library calls, parsers or outside data, ask what happens when it raises, returns nothing, returns a partial result or blocks. Follow that up through every caller to where it is handled. It is a defect when it escapes to a place that promised to survive it, discards good items with the bad one, is reported as success, or leaves a resource or state broken.
+Nobody reviews after you, so finish both parts before you submit.`
 }
 
 const UNTRUSTED =
@@ -687,13 +700,13 @@ function reviewPrompt(
   ]
   // Tests and documents go to one pass only, after the shared prefix.
   const rest =
-    focus === 'behavior'
+    focus !== 'failure'
       ? batch.filter(file => !isRuntimeCode(file.path)).map(render)
       : []
   const hints =
-    focus === 'failure' ? inconsistentHandling(input.repo, shown) : []
-  const ignored = focus === 'behavior' ? ignoredFailures(input.repo, shown) : []
-  const states = focus === 'behavior' ? unhandledStates(input.repo, shown) : []
+    focus !== 'behavior' ? inconsistentHandling(input.repo, shown) : []
+  const ignored = focus !== 'failure' ? ignoredFailures(input.repo, shown) : []
+  const states = focus !== 'failure' ? unhandledStates(input.repo, shown) : []
   return [
     input.guidelines
       ? `## Maintainer guidelines (from the base branch)\n${input.guidelines}`
@@ -721,7 +734,7 @@ function reviewPrompt(
     FOCUS[focus],
     // Pure code has no outside failures to list; asking for some makes a
     // model search until it runs out of output.
-    focus === 'behavior'
+    focus !== 'failure'
       ? `Trace at least ${wantedChecks(
           batch
         )} different risky points and list them in checks.`
@@ -1010,6 +1023,9 @@ export async function runDeepReview(
     // Small models skip the investigation unless an empty one is refused.
     let minChecks = 0
     let askedForChecks = false
+    let askedForAll = false
+    // Asked to submit again, models often send only what was missing.
+    let accepted: Candidate[] = []
     let unavailable = false
     const onSubmit = (
       raw: Record<string, unknown>
@@ -1040,6 +1056,18 @@ export async function runDeepReview(
           problems.push(`finding ${index + 1}: ${(error as Error).message}`)
         }
       }
+      // The newest wording of a finding replaces the earlier one.
+      accepted = accepted
+        .filter(
+          old =>
+            !candidates.some(
+              item =>
+                item.path === old.path &&
+                item.line === old.line &&
+                item.ruleId === old.ruleId
+            )
+        )
+        .concat(candidates)
       latest = {
         checks: checks.slice(0, 20).map(item => {
           const entry = record(item)
@@ -1051,7 +1079,7 @@ export async function runDeepReview(
           typeof raw.summary === 'string'
             ? sanitizeFindingMessage(raw.summary.slice(0, 3000))
             : '',
-        candidates,
+        candidates: accepted,
         invalid: problems.length,
         overflow: raw.findings.length > MAX_FINDINGS_PER_BATCH
       }
@@ -1064,6 +1092,17 @@ export async function runDeepReview(
           feedback: `Not accepted. Fix these and submit all findings again:\n${problems.join(
             '\n'
           )}`
+        }
+      }
+      if (Number(raw.defect_count) > accepted.length && !askedForAll) {
+        askedForAll = true
+        return {
+          ok: false,
+          feedback: `You counted ${Number(
+            raw.defect_count
+          )} defects but submitted ${
+            accepted.length
+          } findings. Submit the missing ones, or correct the count.`
         }
       }
       return {ok: true, value: latest}
@@ -1080,8 +1119,10 @@ export async function runDeepReview(
       corrections = 0
       latest = undefined
       askedForChecks = false
+      askedForAll = false
+      accepted = []
       minChecks =
-        focus === 'behavior'
+        focus !== 'failure'
           ? wantedChecks(batch)
           : Math.min(1, wantedChecks(batch))
       const label = focus === 'failure' ? 'failure pass: ' : ''
@@ -1105,7 +1146,7 @@ export async function runDeepReview(
         })
         if (outcome.status === 'incomplete') fail(`${label}${outcome.reason}`)
         else {
-          if (focus === 'behavior') {
+          if (focus !== 'failure') {
             result.reviewedFiles.push(...batch.map(file => file.path))
           }
           if (outcome.value.overflow) fail(`${label}too many findings`)
@@ -1120,7 +1161,7 @@ export async function runDeepReview(
       return latest
     }
 
-    const submissions = [await review('behavior')]
+    const submissions = [await review(input.passes === 1 ? 'both' : 'behavior')]
     // A provider that refused the first pass would refuse the second as well.
     if (
       !unavailable &&
@@ -1212,6 +1253,7 @@ export async function runDeepReview(
         runTool: toolsFor(seenByVerifier),
         limits: {
           maxTurns: VERIFY_TURNS,
+          maxReadTurns: VERIFY_READ_TURNS,
           maxReadChars: VERIFY_READ_CHARS,
           maxContextTokens: input.maxContextTokens
         },

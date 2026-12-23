@@ -5,7 +5,8 @@ import {resolveLlmConnection} from '../src/llm-provider.ts'
 import {classifyShadowFailure} from '../src/shadow-errors.ts'
 import {createGitHubReader} from './github-reader.mjs'
 
-const MAX_OUTPUT_TOKENS = 16000
+// Thinking counts too: Gemini often hit 16000 and had to answer again.
+const MAX_OUTPUT_TOKENS = 32000
 const CONTEXT_TOKENS = 128000
 
 /** Reads "provider=model,provider=model" and keeps the providers that have a key. */
@@ -59,7 +60,8 @@ export async function runShadowDeep({repository, token, pr, files, connection, m
     title: pr.title ?? '', description: pr.body ?? '', files: input.files,
     unreviewable: [...input.noTextChange, ...input.dataTables, ...input.incomplete],
     repo: input.repo, readBaseFile: input.readBaseFile, guidelines: input.guidelines,
-    language: 'en-US', passes: 2,
+    // One pass found as much as two in trials and needs a third fewer requests.
+    language: 'en-US', passes: 1,
     maxContextTokens: CONTEXT_TOKENS - MAX_OUTPUT_TOKENS - 8000,
     createSession: (system, tools) => {
       const session = createAgentSession({

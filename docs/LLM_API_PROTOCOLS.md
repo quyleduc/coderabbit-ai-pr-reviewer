@@ -86,6 +86,7 @@ with:
   llm_provider: gemini
   openai_heavy_model: gemini-3-flash-preview
   openai_light_model: gemini-3-flash-preview
+  deep_max_output_tokens: '32000' # thinking counts too
 ```
 
 Deep review uses Google's OpenAI-compatible endpoint with the same key; no other

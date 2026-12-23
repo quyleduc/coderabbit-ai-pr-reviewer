@@ -554,3 +554,36 @@ test('the verifier has to work through the code before it decides', async () => 
   const tool = requests[1].body.tools.find(item => item.function.name === 'submit_verdicts')
   assert.deepEqual(Object.keys(tool.function.parameters.properties.verdicts.items.properties).slice(0, 5), ['id', 'trace', 'against', 'proof', 'verdict'])
 })
+
+test('one pass asks for normal logic and failures together', async () => {
+  const {requests} = await run(P, [[review([])]], {passes: 1})
+  const [prompt] = requests.map(r => r.body.messages[1].content)
+  assert.match(prompt, /correctness in normal use/)
+  assert.match(prompt, /returns a partial result or blocks/)
+})
+
+test('the verifier may read twice, then has to decide', async () => {
+  const read = line => ['read_file', {path: 'src/config.c', start_line: line, end_line: line}]
+  const {requests, result} = await run(P, [[review()], [read(1)], [read(2)], [read(3)], [verdict('confirmed')]])
+  assert.equal(result.findings.length, 1)
+  assert.match(requests[4].body.messages.filter(m => m.role === 'tool').at(-1).content, /Reading budget used up/)
+})
+
+test('a defect that was counted but not submitted is asked for once', async () => {
+  const counted = (count, findings) => ['submit_review', {...review(findings)[1], defect_count: count}]
+  const other = {...finding, rule_id: 'RESOURCE_LEAK', problem: 'Forgotten defect'}
+  const both = ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', confidence: 95}, {id: 2, verdict: 'confirmed', confidence: 95}]}]
+  const {result, requests} = await run(P, [[counted(2, [finding])], [counted(2, [finding, other])], [both]])
+  assert.equal(result.findings.length, 2)
+  assert.match(requests[1].body.messages.at(-1).content, /counted 2 defects but submitted 1/)
+  const kept = await run(P, [[counted(2, [finding])], [counted(2, [finding])], [verdict('confirmed')]])
+  assert.equal(kept.result.findings.length, 1)
+})
+
+test('findings from an earlier submission survive one that only adds the missing', async () => {
+  const other = {...finding, rule_id: 'RESOURCE_LEAK', problem: 'Forgotten defect'}
+  const both = ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', confidence: 95}, {id: 2, verdict: 'confirmed', confidence: 95}]}]
+  const first = ['submit_review', {...review([finding])[1], defect_count: 2}]
+  const {result} = await run(P, [[first], [review([other])], [both]])
+  assert.equal(result.findings.length, 2)
+})

@@ -69,6 +69,22 @@ function boundedText(text: string, protocol: string): string {
 const pause = (ms: number): Promise<void> =>
   new Promise(resolve => setTimeout(resolve, ms))
 
+const MAX_WAIT_MS = 120000
+
+/** The wait a server asks for: Retry-After, or retryDelay in Google's error. */
+async function askedDelayMs(response: FetchResponseLike): Promise<number> {
+  const seconds = Number(response.headers?.get?.('retry-after'))
+  if (seconds > 0) return seconds * 1000
+  if (response.status !== 429) return 0
+  try {
+    const body = JSON.stringify(await readBoundedJson(response, 'too large'))
+    const found = /"retryDelay":"(\d+(?:\.\d+)?)s"/.exec(body ?? '')
+    return found ? Number(found[1]) * 1000 : 0
+  } catch {
+    return 0
+  }
+}
+
 export async function postJson<T = string>(
   url: string,
   headers: Record<string, string>,
@@ -123,18 +139,19 @@ export async function postJson<T = string>(
         response.status === 408 ||
         response.status === 429 ||
         (response.status >= 500 && response.status < 600)
-      if (
+      const mayRetry =
         retryable &&
         (response.status !== 429 || retryRateLimits) &&
         attempt < retries
-      ) {
+      const asked = mayRetry ? await askedDelayMs(response) : 0
+      // A used-up daily quota asks for hours; waiting less cannot help.
+      if (mayRetry && asked <= MAX_WAIT_MS) {
         const backoff = Math.min(1000 * 2 ** attempt, 10000)
-        const asked = Number(response.headers?.get?.('retry-after')) * 1000
         await delay(
           response.status !== 429 && response.status !== 503
             ? backoff
             : asked > 0
-            ? Math.min(Math.max(asked, backoff), 120000)
+            ? Math.max(asked, backoff)
             : Math.max(backoff, options.rateLimitDelayMs ?? 0)
         )
         continue

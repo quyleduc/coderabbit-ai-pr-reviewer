@@ -26,7 +26,8 @@ with:
    Near the context limit the model has to stop reading and submit.
 3. A second session gets the same code but only asks what happens when devices, files,
    parsers or other systems fail. The shared start of the prompt can be cached. Set
-   `deep_passes: '1'` to skip it.
+   `deep_passes: '1'` to ask for both in one session, which needs fewer requests
+   and suits free tiers with a daily limit.
 4. Each finding needs an added line with exact evidence, a trigger, an impact, and
    matching quotes for any other file it cites. Mismatches go back to the model
    twice, then only the bad findings are dropped.
@@ -85,3 +86,6 @@ at least that much, at a lower price where the provider caches prompts.
   runs and posted no false comment on the same pull request in its one run. Its free tier
   allowed 20 requests a day, enough for about two reviews. Gemini 3.5 Flash-Lite posted
   none of the 4 bugs.
+- One pass instead of two, Nemotron, two runs each on the same 4 bugs: 4 and 4 found with
+  6 and 10 requests, against 3 and 4 found with 10 and 14. These bugs are mostly plain
+  logic; how much the separate failure pass adds on real code is not known.
