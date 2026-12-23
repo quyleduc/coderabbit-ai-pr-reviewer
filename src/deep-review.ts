@@ -13,11 +13,13 @@ import {
   findSymbol,
   hasCaller,
   ignoredFailures,
+  inheritedLookups,
   isRuntimeCode,
   parsePatch,
   relatedCode,
   renderChangedFile,
   ShownCode,
+  textCleaners,
   inconsistentHandling,
   fieldOrigins,
   unhandledStates
@@ -746,6 +748,13 @@ function reviewPrompt(
     focus !== 'behavior' ? inconsistentHandling(input.repo, shown) : []
   const ignored = focus !== 'failure' ? ignoredFailures(input.repo, shown) : []
   const states = focus !== 'failure' ? unhandledStates(input.repo, shown) : []
+  const added = new Map(
+    focus !== 'failure'
+      ? runtime.map(file => [file.path, parsePatch(file.patch).added] as const)
+      : []
+  )
+  const lookups = inheritedLookups(input.repo, added)
+  const cleaners = textCleaners(input.repo, added)
   return [
     input.guidelines
       ? `## Maintainer guidelines (from the base branch)\n${input.guidelines}`
@@ -785,6 +794,16 @@ function reviewPrompt(
       : '',
     states.length > 0
       ? `## States that may be lost, found by static search\nThe lines below test only the good state. Answer each group in checks: in every other state, what does the user see, and can they tell it from a true "nothing there" or zero? Look also for code here that shows the same data without testing the state at all.\n${states.join(
+          '\n'
+        )}`
+      : '',
+    lookups.length > 0
+      ? `## Table lookups with a computed key, found by static search\nEvery plain object also has inherited names such as "constructor" and "toString". Answer each in checks: where does the key come from, and what happens when it is one of those names? If the key can only be a known value, it is no defect.\n${lookups.join(
+          '\n'
+        )}`
+      : '',
+    cleaners.length > 0
+      ? `## Functions that delete text by pattern, found by static search\nAnswer each in checks: which callers pass text that may hold valid content of the same shape, such as source code, paths, names or math, and what is lost from it? It is a defect only if a real caller needs what is deleted.\n${cleaners.join(
           '\n'
         )}`
       : '',

@@ -39,6 +39,9 @@ precision has not been measured yet.
    already seen is not sent again. Files in one PR are reviewed together, up to 120,000
    characters of diff per session (less for a small context window) and 6 sessions.
    Near the context limit the model has to stop reading and submit.
+   Static searches add questions the model must answer: failure results that are ignored,
+   states and errors handled in one place only, plain objects read with a computed key, and
+   functions that delete text by pattern. They are questions, not findings.
 3. A second session gets the same code but only asks what happens when devices, files,
    parsers or other systems fail. The shared start of the prompt can be cached. Set
    `deep_passes: '1'` to ask for both in one session, which needs fewer requests
