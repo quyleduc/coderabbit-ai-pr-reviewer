@@ -579,3 +579,11 @@ test('a defect that was counted but not submitted is asked for once', async () =
   const kept = await run(P, [[counted(2, [finding])], [counted(2, [finding])], [verdict('confirmed')]])
   assert.equal(kept.result.findings.length, 1)
 })
+
+test('findings from an earlier submission survive one that only adds the missing', async () => {
+  const other = {...finding, rule_id: 'RESOURCE_LEAK', problem: 'Forgotten defect'}
+  const both = ['submit_verdicts', {verdicts: [{id: 1, verdict: 'confirmed', confidence: 95}, {id: 2, verdict: 'confirmed', confidence: 95}]}]
+  const first = ['submit_review', {...review([finding])[1], defect_count: 2}]
+  const {result} = await run(P, [[first], [review([other])], [both]])
+  assert.equal(result.findings.length, 2)
+})

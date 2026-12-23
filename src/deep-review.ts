@@ -1024,6 +1024,8 @@ export async function runDeepReview(
     let minChecks = 0
     let askedForChecks = false
     let askedForAll = false
+    // Asked to submit again, models often send only what was missing.
+    let accepted: Candidate[] = []
     let unavailable = false
     const onSubmit = (
       raw: Record<string, unknown>
@@ -1054,6 +1056,18 @@ export async function runDeepReview(
           problems.push(`finding ${index + 1}: ${(error as Error).message}`)
         }
       }
+      // The newest wording of a finding replaces the earlier one.
+      accepted = accepted
+        .filter(
+          old =>
+            !candidates.some(
+              item =>
+                item.path === old.path &&
+                item.line === old.line &&
+                item.ruleId === old.ruleId
+            )
+        )
+        .concat(candidates)
       latest = {
         checks: checks.slice(0, 20).map(item => {
           const entry = record(item)
@@ -1065,7 +1079,7 @@ export async function runDeepReview(
           typeof raw.summary === 'string'
             ? sanitizeFindingMessage(raw.summary.slice(0, 3000))
             : '',
-        candidates,
+        candidates: accepted,
         invalid: problems.length,
         overflow: raw.findings.length > MAX_FINDINGS_PER_BATCH
       }
@@ -1080,15 +1094,15 @@ export async function runDeepReview(
           )}`
         }
       }
-      if (Number(raw.defect_count) > raw.findings.length && !askedForAll) {
+      if (Number(raw.defect_count) > accepted.length && !askedForAll) {
         askedForAll = true
         return {
           ok: false,
           feedback: `You counted ${Number(
             raw.defect_count
           )} defects but submitted ${
-            raw.findings.length
-          } findings. Submit all findings again with the missing ones, or correct the count.`
+            accepted.length
+          } findings. Submit the missing ones, or correct the count.`
         }
       }
       return {ok: true, value: latest}
@@ -1106,6 +1120,7 @@ export async function runDeepReview(
       latest = undefined
       askedForChecks = false
       askedForAll = false
+      accepted = []
       minChecks =
         focus !== 'failure'
           ? wantedChecks(batch)
