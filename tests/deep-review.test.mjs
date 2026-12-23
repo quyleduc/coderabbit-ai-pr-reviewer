@@ -587,3 +587,36 @@ test('findings from an earlier submission survive one that only adds the missing
   const {result} = await run(P, [[first], [review([other])], [both]])
   assert.equal(result.findings.length, 2)
 })
+
+test('the verifier sees what the PR set out to do', async () => {
+  const {requests} = await run(P, [[review()], [verdict('rejected')]], {title: 'Fail closed', description: 'Now throws on empty replies.'})
+  assert.match(requests[1].body.messages[1].content, /Title: Fail closed\n\nNow throws on empty replies\./)
+  assert.match(requests[1].body.messages[0].content, /names as its purpose/)
+})
+
+test('a clean verdict without any look is questioned once, for larger changes only', async () => {
+  const big = '@@ -0,0 +1,25 @@\n' + Array.from({length: 25}, (_, i) => `+int v${i} = ${i};`).join('\n')
+  const large = {files: [{path: 'src/big.c', patch: big}]}
+  const {requests} = await run(P, [[review([])], [review([])]], large)
+  assert.match(requests[1].body.messages.at(-1).content, /three riskiest changed functions/)
+  await run(P, [[['grep', {query: 'get_config'}]], [review([])]], large)
+  await run(P, [[review([])]])
+})
+
+test('findings sent as JSON text and unescaped code are understood', async () => {
+  const [name, input] = review()
+  const asText = await run(P, [[[name, {...input, findings: JSON.stringify(input.findings)}]], [verdict('confirmed')]])
+  assert.equal(asText.result.findings.length, 1)
+  // As a model writes it: a line break and a lone backslash inside a string.
+  const broken = JSON.stringify({...input, summary: 'S'}).replace('"S"', '"a\\s b\nc"')
+  assert.throws(() => JSON.parse(broken))
+  const call = {id: 'c0', type: 'function', function: {name, arguments: broken}}
+  const {result, requests} = await run(P, [
+    {raw: {choices: [{finish_reason: 'tool_calls', message: {content: null, tool_calls: [{...call, function: {name: 'grep', arguments: '{"query": "a\\s"}'}}]}}]}},
+    {raw: {choices: [{finish_reason: 'tool_calls', message: {content: null, tool_calls: [call]}}]}},
+    [verdict('confirmed')]
+  ])
+  assert.equal(result.findings.length, 1)
+  const replayed = requests[1].body.messages.find(m => m.role === 'assistant').tool_calls[0].function.arguments
+  assert.deepEqual(JSON.parse(replayed), {query: 'a\\s'})
+})
