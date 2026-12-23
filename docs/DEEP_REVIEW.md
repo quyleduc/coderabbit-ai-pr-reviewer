@@ -81,4 +81,7 @@ at least that much, at a lower price where the provider caches prompts.
 - Accuracy depends on the model and is only known from a small trial with the free
   Nemotron 3 Ultra (December 2026, two runs each): it found all 4 bugs planted in a small
   change without a false comment, but posted 1 and 2 false comments on a real 14-file
-  pull request.
+  pull request. Gemini 3 Flash (`gemini-3-flash-preview`) also found all 4 in two
+  runs and posted no false comment on the same pull request in its one run. Its free tier
+  allowed 20 requests a day, enough for about two reviews. Gemini 3.5 Flash-Lite posted
+  none of the 4 bugs.
