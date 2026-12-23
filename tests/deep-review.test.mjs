@@ -587,3 +587,84 @@ test('findings from an earlier submission survive one that only adds the missing
   const {result} = await run(P, [[first], [review([other])], [both]])
   assert.equal(result.findings.length, 2)
 })
+
+test('the verifier sees what the PR set out to do', async () => {
+  const {requests} = await run(P, [[review()], [verdict('rejected')]], {title: 'Fail closed', description: 'Now throws on empty replies.'})
+  assert.match(requests[1].body.messages[1].content, /Title: Fail closed\n\nNow throws on empty replies\./)
+  assert.match(requests[1].body.messages[0].content, /names as its purpose/)
+})
+
+test('a clean verdict without any look is questioned once, for larger changes only', async () => {
+  const big = '@@ -0,0 +1,25 @@\n' + Array.from({length: 25}, (_, i) => `+int v${i} = ${i};`).join('\n')
+  const large = {files: [{path: 'src/big.c', patch: big}]}
+  const {requests} = await run(P, [[review([])], [review([])]], large)
+  assert.match(requests[1].body.messages.at(-1).content, /three riskiest changed functions/)
+  await run(P, [[['grep', {query: 'get_config'}]], [review([])]], large)
+  await run(P, [[review([])]])
+})
+
+test('findings sent as JSON text and unescaped code are understood', async () => {
+  const [name, input] = review()
+  const asText = await run(P, [[[name, {...input, findings: JSON.stringify(input.findings)}]], [verdict('confirmed')]])
+  assert.equal(asText.result.findings.length, 1)
+  // As a model writes it: a line break and a lone backslash inside a string.
+  const broken = JSON.stringify({...input, summary: 'S'}).replace('"S"', '"a\\s b\nc"')
+  assert.throws(() => JSON.parse(broken))
+  const call = {id: 'c0', type: 'function', function: {name, arguments: broken}}
+  const {result, requests} = await run(P, [
+    {raw: {choices: [{finish_reason: 'tool_calls', message: {content: null, tool_calls: [{...call, function: {name: 'grep', arguments: '{"query": "a\\s"}'}}]}}]}},
+    {raw: {choices: [{finish_reason: 'tool_calls', message: {content: null, tool_calls: [call]}}]}},
+    [verdict('confirmed')]
+  ])
+  assert.equal(result.findings.length, 1)
+  const replayed = requests[1].body.messages.find(m => m.role === 'assistant').tool_calls[0].function.arguments
+  assert.deepEqual(JSON.parse(replayed), {query: 'a\\s'})
+})
+
+const judgeWith = script => {
+  const seen = []
+  const queue = [...script]
+  const createVerifySession = (system, tools) => {
+    seen.push(system)
+    return createAgentSession({
+      connection: {apiKey: 'k2', apiBaseUrl: 'https://judge.example.com/v1', protocol: P}, model: 'm2',
+      system, tools, maxOutputTokens: 1000, retries: 0, delay: async () => {},
+      fetcher: async () => {
+        const step = queue.shift()
+        return typeof step === 'number' ? {ok: false, status: step, json: async () => ({})}
+          : {ok: true, status: 200, json: async () => wire[P](step)}
+      }
+    })
+  }
+  return {createVerifySession, seen, queue}
+}
+
+test('another model can judge the findings, and the review model then stays out of it', async () => {
+  const judge = judgeWith([[verdict('rejected')]])
+  const {result, requests} = await run(P, [[review()]], judge)
+  assert.equal(requests.length, 1)
+  assert.equal(judge.seen.length, 1)
+  assert.equal(result.findings.length, 0)
+  assert.equal(result.rejected, 1)
+  assert.equal(result.usage.requests, 2)
+})
+
+test('the review model judges when the other model fails or never decides', async () => {
+  for (const script of [[429], [503], Array(6).fill([['grep', {query: 'get_config'}]])]) {
+    const logs = []
+    const judge = judgeWith(script)
+    const {result} = await run(P, [[review()], [verdict('confirmed')]], {...judge, log: line => logs.push(line)})
+    assert.equal(judge.queue.length, 0)
+    assert.equal(result.findings[0].verified, true)
+    assert.match(logs.join('\n'), /Verifier model unavailable/)
+    assert.doesNotMatch(logs.join('\n'), /Finding verification/)
+  }
+})
+
+test('half an answer from the other model is not mixed with the review model', async () => {
+  const second = {...finding, problem: 'Another defect', rule_id: 'NULL_DEREF'}
+  const judge = judgeWith([[verdict('rejected')], 500])
+  const {result} = await run(P, [[review([finding, second])], 500], judge)
+  // The first model rejected one, but nobody finished the job: keep both, labelled.
+  assert.deepEqual(result.findings.map(item => item.verified), [false, false])
+})

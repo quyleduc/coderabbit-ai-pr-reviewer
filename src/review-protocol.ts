@@ -91,15 +91,29 @@ function isEscaped(text: string, index: number): boolean {
   return backslashes % 2 === 1
 }
 
+/** A fence closes on a line of its own with at least as many backticks. */
+function findClosingFence(
+  text: string,
+  start: number,
+  openLen: number
+): number {
+  const closing = /\n {0,3}(`{3,})[ \t\r]*(?=\n|$)/g
+  closing.lastIndex = start
+  let match: RegExpExecArray | null
+  while ((match = closing.exec(text)) !== null) {
+    if (match[1].length >= openLen) return closing.lastIndex
+  }
+  return -1
+}
+
 function findClosingBackticks(
   text: string,
   start: number,
-  openLen: number,
-  allowNewline: boolean
+  openLen: number
 ): number {
   let j = start
   while (j < text.length) {
-    if (!allowNewline && text[j] === '\n') return -1
+    if (text[j] === '\n') return -1
     if (text[j] !== '`') {
       j++
       continue
@@ -124,8 +138,14 @@ export function sanitizeFindingMessage(raw: string): string {
     }
     let openLen = 0
     while (i + openLen < text.length && text[i + openLen] === '`') openLen++
-    const isFence = openLen >= 3 && (i === 0 || text[i - 1] === '\n')
-    const end = findClosingBackticks(text, i + openLen, openLen, isFence)
+    // A backtick later on the opening line makes it inline code, not a fence.
+    const isFence =
+      openLen >= 3 &&
+      (i === 0 || text[i - 1] === '\n') &&
+      /^[^`\n]*(?:\n|$)/.test(text.slice(i + openLen))
+    const end = isFence
+      ? findClosingFence(text, i + openLen, openLen)
+      : findClosingBackticks(text, i + openLen, openLen)
     if (end === -1) {
       i += openLen
       continue

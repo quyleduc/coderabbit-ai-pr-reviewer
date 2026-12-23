@@ -87,11 +87,39 @@ function count(value: unknown): number {
 
 function parseArguments(raw: unknown): Json | null {
   if (typeof raw !== 'string') return record(raw)
-  try {
-    return record(JSON.parse(raw.trim() === '' ? '{}' : raw))
-  } catch {
-    return null
+  for (const text of [raw.trim() === '' ? '{}' : raw, repairStrings(raw)]) {
+    try {
+      return record(JSON.parse(text))
+    } catch {
+      // Try the repaired text, then give up.
+    }
   }
+  return null
+}
+
+/** Models quote code such as /\\s/ or a line break without escaping it. */
+function repairStrings(json: string): string {
+  return json.replace(/"(?:[^"\\]|\\[\s\S])*"/g, quoted =>
+    quoted
+      .replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])|\\/g, (all, known) =>
+        known ? all : '\\\\'
+      )
+      .replace(
+        // eslint-disable-next-line no-control-regex
+        /[\u0000-\u001f]/g,
+        char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
+      )
+  )
+}
+
+/** Some servers parse replayed arguments and refuse broken JSON. */
+function replayable(raw: unknown, input: Json | null): string {
+  try {
+    if (typeof raw === 'string' && record(JSON.parse(raw))) return raw
+  } catch {
+    // Fall through to what was understood.
+  }
+  return JSON.stringify(input ?? {})
 }
 
 function callFrom(id: unknown, name: unknown, input: Json | null): ToolCall {
@@ -309,19 +337,15 @@ function openAiSession(options: AgentSessionOptions): AgentSession {
         const echo: Json = {role: 'assistant', content: message.content ?? ''}
 
         if (rawCalls.length > 0) {
-          // Some servers parse replayed arguments and refuse broken JSON.
           // eslint-disable-next-line camelcase
-          echo.tool_calls = rawCalls.map((rawCall, index) =>
-            turn.calls[index]?.input === null
-              ? {
-                  ...record(rawCall),
-                  function: {
-                    ...record(record(rawCall)?.function),
-                    arguments: '{}'
-                  }
-                }
-              : rawCall
-          )
+          echo.tool_calls = rawCalls.map((rawCall, index) => {
+            const fn = record(record(rawCall)?.function)
+            const input = turn.calls[index]?.input ?? null
+            return {
+              ...record(rawCall),
+              function: {...fn, arguments: replayable(fn?.arguments, input)}
+            }
+          })
         }
         // Reasoning models behind compatible APIs may need these replayed.
         for (const key of ['reasoning_content', 'reasoning_details']) {
@@ -420,15 +444,18 @@ function responsesSession(options: AgentSessionOptions): AgentSession {
           if (turn.calls.length > 0) turn.stop = 'tools'
         }
         if (turn.stop !== 'truncated') {
-          const broken = new Set(
-            turn.calls.filter(call => call.input === null).map(call => call.id)
-          )
+          const inputs = new Map(turn.calls.map(call => [call.id, call.input]))
           items.push(
             ...root.output.map(output => {
               const item = record(output)
-              return item?.type === 'function_call' &&
-                broken.has(String(item.call_id))
-                ? {...item, arguments: '{}'}
+              return item?.type === 'function_call'
+                ? {
+                    ...item,
+                    arguments: replayable(
+                      item.arguments,
+                      inputs.get(String(item.call_id)) ?? null
+                    )
+                  }
                 : output
             })
           )

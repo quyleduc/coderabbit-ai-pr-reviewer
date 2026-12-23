@@ -340,3 +340,17 @@ test('repeated added lines omit evidence so distinct locations with same rule_id
   )
   assert.equal(second.pending.length, 1)
 })
+
+test('sanitizeFindingMessage closes a fence the way GitHub does', () => {
+  const longer = sanitizeFindingMessage('```c\n@param x <b>\n````\ncc @bob')
+  assert.match(longer, /@param x <b>/)
+  assert.doesNotMatch(longer, /@bob/)
+  // Backticks inside a line do not close it, so what follows is still code.
+  const inner = sanitizeFindingMessage('```\na ``` b\n@param\n```\n@bob')
+  assert.match(inner, /@param/)
+  assert.doesNotMatch(inner, /@bob/)
+  // Not a fence at all: inline code at the start of a line.
+  const inline = sanitizeFindingMessage('```@a``` then @bob\n```\n@param\n```')
+  assert.match(inline, /```@a``` then bob/)
+  assert.match(inline, /@param/)
+})

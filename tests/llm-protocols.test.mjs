@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {resolveLlmConnection} from '../src/llm-provider.ts'
+import {resolveLlmConnection, resolveVerifierModel} from '../src/llm-provider.ts'
 import {requestLlmText} from '../src/llm-adapters.ts'
 
 const credentials = {
@@ -390,4 +390,17 @@ test('non-Responses protocol output size is capped before review parsing', async
     }),
     /size limit/i
   )
+})
+
+test('a verifier model gets its own provider, key and address', () => {
+  const connection = resolveLlmConnection('openai-compatible', credentials, 'https://gateway.example.com/v1')
+  const review = {provider: 'openai-compatible', connection, baseUrl: 'https://gateway.example.com/v1'}
+  const pick = (provider, model, env = credentials) => resolveVerifierModel({provider, model}, review, env)
+  assert.equal(pick('', ' '), null)
+  assert.deepEqual(pick('', 'other'), {provider: 'openai-compatible', model: 'other', connection})
+  const gemini = pick('gemini', 'gemini-3-flash-preview')
+  assert.equal(gemini.connection.apiKey, 'gemini-secret')
+  assert.doesNotMatch(gemini.connection.apiBaseUrl, /gateway/)
+  assert.throws(() => pick('gemini', ''), /needs deep_verify_model/)
+  assert.throws(() => pick('gemini', 'm', {LLM_API_KEY: 'x'}), /Missing gemini provider credentials/)
 })

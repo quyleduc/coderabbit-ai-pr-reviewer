@@ -72,7 +72,9 @@ async function run(): Promise<void> {
     getInput('deep_max_output_tokens'),
     getInput('deep_context_tokens'),
     getInput('deep_passes'),
-    getInput('deep_suggest_fixes').trim().toLowerCase() === 'true'
+    getInput('deep_suggest_fixes').trim().toLowerCase() === 'true',
+    getInput('deep_verify_provider'),
+    getInput('deep_verify_model')
   )
 
   // print options

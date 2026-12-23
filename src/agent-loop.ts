@@ -93,7 +93,8 @@ export async function runAgent<T>(
       const result: ToolResult = {id: call.id, content: '', isError: true}
       results.push(result)
       if (call.input === null) {
-        result.content = 'Tool arguments must be one valid JSON object.'
+        result.content =
+          'Tool arguments must be one valid JSON object. Escape quotes, backslashes and line breaks inside strings, and keep texts short.'
       } else if (call.name === submitTool) {
         const check = task.onSubmit(call.input)
         if (check.ok) return {status: 'submitted', value: check.value}

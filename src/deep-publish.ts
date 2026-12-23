@@ -14,9 +14,13 @@ import {
   type DeepSourceFile,
   type RepoReader
 } from './deep-collect'
-import {runDeepReview} from './deep-review'
+import {runDeepReview, type SessionFactory} from './deep-review'
 import {fitSections, listSection, plainText} from './deep-text'
-import {resolveLlmConnection} from './llm-provider'
+import {
+  resolveLlmConnection,
+  resolveVerifierModel,
+  type VerifierModel
+} from './llm-provider'
 import {octokit} from './octokit'
 import {type Options} from './options'
 import {filterUnpublishedFindings} from './review-dedup'
@@ -120,6 +124,42 @@ export async function deepReview(
     options.apiBaseUrl,
     options.llmProtocol
   )
+  let verifier: VerifierModel | null
+  try {
+    verifier = resolveVerifierModel(
+      {provider: options.deepVerifyProvider, model: options.deepVerifyModel},
+      {
+        provider: options.llmProvider,
+        connection,
+        baseUrl: options.apiBaseUrl
+      },
+      process.env
+    )
+  } catch (error) {
+    // Fixed strings about the setup; they never contain a key.
+    setFailed(`Verifier model: ${(error as Error).message}`)
+    return
+  }
+  const sessions =
+    (
+      provider: string,
+      model: string,
+      llm: typeof connection,
+      canWait: boolean
+    ): SessionFactory =>
+    (system, tools) =>
+      createAgentSession({
+        connection: llm,
+        model,
+        system,
+        tools,
+        maxOutputTokens,
+        timeoutMs: options.openaiTimeoutMS,
+        retries: options.openaiRetries,
+        retryRateLimits:
+          canWait && provider !== 'freemodel' && !model.endsWith(':free'),
+        rateLimitDelayMs: 20000
+      })
   const input = await collectDeepInput({
     reader: githubReader(owner, repo),
     selected: job.selected,
@@ -147,20 +187,21 @@ export async function deepReview(
     suggestFixes: options.deepSuggestFixes,
     maxContextTokens,
     concurrency: options.openaiConcurrencyLimit,
-    createSession: (system, tools) =>
-      createAgentSession({
-        connection,
-        model: options.openaiHeavyModel,
-        system,
-        tools,
-        maxOutputTokens,
-        timeoutMs: options.openaiTimeoutMS,
-        retries: options.openaiRetries,
-        retryRateLimits:
-          options.llmProvider !== 'freemodel' &&
-          !options.openaiHeavyModel.endsWith(':free'),
-        rateLimitDelayMs: 20000
-      }),
+    createSession: sessions(
+      options.llmProvider,
+      options.openaiHeavyModel,
+      connection,
+      true
+    ),
+    // At a rate limit the review model takes over, so waiting gains nothing.
+    ...(verifier && {
+      createVerifySession: sessions(
+        verifier.provider,
+        verifier.model,
+        verifier.connection,
+        false
+      )
+    }),
     log: warning
   })
   const incomplete = [...input.incomplete, ...result.incomplete]
